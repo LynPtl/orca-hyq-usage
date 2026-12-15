@@ -9,7 +9,9 @@ import {
   formatMoney,
   formatPercent,
   resetDateAt,
+  reportStart,
   siteDate,
+  weekStartOf,
   type BuildSnapshotInput
 } from './model'
 
@@ -27,15 +29,21 @@ function input(overrides: Partial<BuildSnapshotInput> = {}): BuildSnapshotInput 
     },
     monthUsage: {
       rows: [
-        { model: 'deepseek-flash', cost: 46.2015 },
-        { model: 'deepseek-flash', cost: 10 },
-        { model: 'qwen-max', cost: 4.4 }
+        { model: 'deepseek-flash', client: 'OMP', cost: 46.2015, tokens: 400_000_000, date: '2026-12-09' },
+        { model: 'deepseek-flash', client: 'OMP', cost: 10, tokens: 100_000_000, date: '2026-12-09' },
+        { model: 'qwen-max', client: 'Pi', cost: 4.4, tokens: 50_000_000, date: '2026-12-09' }
       ]
     },
     leaderboard: {
       leaderboard: [
         { username: 'someone', total_tokens: 20, total_spend: 300 },
         { username: 'fengkewei', total_tokens: 1000, total_spend: 108 }
+      ]
+    },
+    weekLeaderboard: {
+      leaderboard: [
+        { username: 'fengkewei', total_tokens: 700, total_spend: 50 },
+        { username: 'other', total_tokens: 900, total_spend: 200 }
       ]
     },
     monthLeaderboard: {
@@ -59,11 +67,29 @@ test('keeps the account card and every log amount in yuan', () => {
   assert.equal(snapshot.month.requests, 8357)
   assert.equal(snapshot.today.tokens, 214_000_000)
   assert.equal(snapshot.today.spend, 21.6)
-  // Model spend is the month's cost rows as the site reports them, in yuan.
-  assert.equal(snapshot.models[0].name, 'deepseek-flash')
+  // Model spend is the month's cost rows as the site reports them, in yuan. The share is
+  // against the rows that carry a model, so the models of a window add up to 100%.
+  const monthModels = snapshot.models.month
+  assert.equal(monthModels[0].name, 'deepseek-flash')
   const flashCny = 46.2015 + 10
-  assert.ok(Math.abs(snapshot.models[0].spend - flashCny) < 1e-9)
-  assert.ok(Math.abs(snapshot.models[0].share - (flashCny / CNY) * 100) < 0.06)
+  assert.ok(Math.abs(monthModels[0].spend - flashCny) < 1e-9)
+  assert.ok(Math.abs(monthModels[0].share - (flashCny / (flashCny + 4.4)) * 100) < 0.06)
+  // The same rows are grouped by caller, each share against its own window total.
+  const monthClients = snapshot.clients.month
+  assert.equal(monthClients[0].name, 'OMP')
+  assert.ok(Math.abs(monthClients[0].spend - 56.2015) < 1e-9)
+  assert.equal(monthClients[0].tokens, 500_000_000)
+  assert.equal(monthClients[0].spendShare, 92.7)
+  assert.equal(monthClients[0].tokenShare, 90.9)
+  assert.equal(monthClients[1].name, 'Pi')
+  assert.equal(monthClients[1].tokens, 50_000_000)
+  assert.equal(monthClients[1].spendShare, 7.3)
+  // Every sample row is dated today, so all three windows agree.
+  assert.deepEqual(
+    snapshot.clients.today.map((client) => client.name),
+    ['OMP', 'Pi']
+  )
+  assert.equal(snapshot.clients.week[0].spendShare, 92.7)
   assert.equal(snapshot.rank.today.total, 2)
   assert.equal(snapshot.rank.today.tokenRank, 1)
   assert.equal(snapshot.rank.today.spendRank, 2)
@@ -109,13 +135,42 @@ test('the month window follows the site timezone across a year boundary', () => 
   assert.equal(after.today, '2027-01-01')
   assert.equal(after.monthStart, '2027-01-01')
 
+  // 2026-12-31 is a Thursday, 2027-01-01 a Friday: both sit in the week of Monday 2026-12-28.
+  assert.equal(before.weekStart, '2026-12-28')
+  assert.equal(after.weekStart, '2026-12-28')
+
   assert.equal(siteDate(Date.parse('2025-12-31T16:00:00Z')), '2026-01-01')
+})
+
+test('the week window runs Monday to Sunday', () => {
+  assert.equal(weekStartOf('2026-12-14'), '2026-12-14') // Monday
+  assert.equal(weekStartOf('2026-12-16'), '2026-12-14') // Wednesday
+  assert.equal(weekStartOf('2026-12-20'), '2026-12-14') // Sunday stays in the same week
+  assert.equal(weekStartOf('2026-12-21'), '2026-12-21') // next Monday
+  // A week that spans the new year: Monday 2026-12-28 .. Sunday 2027-01-03.
+  assert.equal(weekStartOf('2027-01-01'), '2026-12-28')
+  assert.equal(weekStartOf('2027-01-03'), '2026-12-28')
+  assert.equal(weekStartOf('2027-01-04'), '2027-01-04')
+  // An unreadable date is passed through rather than guessed at.
+  assert.equal(weekStartOf('not-a-date'), 'not-a-date')
+})
+
+test('the usage report starts at the week when the week began last month', () => {
+  // Monday 2026-12-28 .. Sunday 2027-01-03, so 2027-01-01's week starts in the old month.
+  const spanning = dateWindow(Date.parse('2027-01-01T04:00:00Z'))
+  assert.equal(spanning.today, '2027-01-01')
+  assert.equal(spanning.monthStart, '2027-01-01')
+  assert.equal(spanning.weekStart, '2026-12-28')
+  assert.equal(reportStart(spanning), '2026-12-28')
+  // Inside a single month the month's first day is the earlier bound.
+  assert.equal(reportStart(dateWindow(Date.parse('2026-12-16T04:00:00Z'))), '2026-12-01')
 })
 
 test('models cap at five plus an aggregated 其他 row', () => {
   const rows = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((model, index) => ({
     model,
-    cost: 7 * (index + 1)
+    cost: 7 * (index + 1),
+    date: '2026-12-05'
   }))
   const snapshot = buildSnapshot(
     input({
@@ -125,15 +180,87 @@ test('models cap at five plus an aggregated 其他 row', () => {
     })
   )
   assert.deepEqual(
-    snapshot.models.map((model) => model.name),
+    snapshot.models.month.map((model) => model.name),
     ['g', 'f', 'e', 'd', 'c', '其他']
   )
-  assert.equal(snapshot.models[5].spend, 21)
-  const shareSum = snapshot.models.reduce((sum, model) => sum + model.share, 0)
+  assert.equal(snapshot.models.month[5].spend, 21)
+  const shareSum = snapshot.models.month.reduce((sum, model) => sum + model.share, 0)
   assert.ok(Math.abs(shareSum - 100) < 0.2)
 })
 
-test('ranks by tokens and by spend, with — and an overflow marker for absent accounts', () => {
+test('callers are aggregated and capped at five plus 其他', () => {
+  const rows = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((client, index) => ({
+    client,
+    cost: 7 * (index + 1),
+    tokens: 1000 * (index + 1),
+    date: '2026-12-05'
+  }))
+  const snapshot = buildSnapshot(
+    input({
+      monthStats: { total_spend: 196, total_tokens: 28_000, total_requests: 1 },
+      monthUsage: { rows },
+      leaderboard: { leaderboard: [] },
+      weekLeaderboard: { leaderboard: [] },
+      monthLeaderboard: { leaderboard: [] }
+    })
+  )
+  assert.deepEqual(
+    snapshot.clients.month.map((client) => client.name),
+    ['g', 'f', 'e', 'd', 'c', '其他']
+  )
+  // The tail keeps both totals, so its two shares stay comparable.
+  assert.equal(snapshot.clients.month[5].spend, 21)
+  assert.equal(snapshot.clients.month[5].tokens, 3000)
+  // A caller whose money rounds to ¥0.00 is dropped, like the model list.
+  const quiet = buildSnapshot(
+    input({
+      monthUsage: {
+        rows: [
+          { client: 'real', cost: 30, tokens: 1000, date: '2026-12-05' },
+          { client: 'rounding-error', cost: 0.002, tokens: 5, date: '2026-12-05' }
+        ]
+      }
+    })
+  )
+  assert.deepEqual(
+    quiet.clients.month.map((client) => client.name),
+    ['real']
+  )
+})
+
+test('callers are split by day and by the site week', () => {
+  const snapshot = buildSnapshot(
+    input({
+      // Wednesday 2026-12-16 12:00 in Shanghai; the week starts Monday 2026-12-14.
+      now: Date.parse('2026-12-16T04:00:00Z'),
+      monthUsage: {
+        rows: [
+          { date: '2026-12-14', client: 'OMP', cost: 10, tokens: 1000 },
+          { date: '2026-12-16', client: 'Pi', cost: 30, tokens: 3000 },
+          { date: '2026-12-10', client: 'OMP', cost: 60, tokens: 6000 }
+        ]
+      }
+    })
+  )
+  assert.deepEqual(
+    snapshot.clients.today.map((client) => client.name),
+    ['Pi']
+  )
+  assert.deepEqual(
+    snapshot.clients.week.map((client) => client.name),
+    ['Pi', 'OMP']
+  )
+  assert.deepEqual(
+    snapshot.clients.month.map((client) => client.name),
+    ['OMP', 'Pi']
+  )
+  // Every window divides by its own total: 30/30, 30/40 and 70/100.
+  assert.equal(snapshot.clients.today[0].spendShare, 100)
+  assert.equal(snapshot.clients.week[0].spendShare, 75)
+  assert.equal(snapshot.clients.month[0].spendShare, 70)
+})
+
+test('ranks by tokens and by spend, and keeps no rank for an absent account', () => {
   const board = {
     leaderboard: [
       { username: 'a', total_tokens: 100, total_spend: 720 },
@@ -142,12 +269,21 @@ test('ranks by tokens and by spend, with — and an overflow marker for absent a
     ]
   }
   const snapshot = buildSnapshot(
-    input({ leaderboard: board, monthLeaderboard: { leaderboard: [] }, username: 'me' })
+    input({
+      leaderboard: board,
+      weekLeaderboard: board,
+      monthLeaderboard: { leaderboard: [] },
+      username: 'me'
+    })
   )
   // Token ties keep the site's row order: me before b.
   assert.equal(snapshot.rank.today.tokenRank, 1)
   assert.equal(snapshot.rank.today.spendRank, 3)
   assert.equal(snapshot.rank.today.total, 3)
+  // The week board ranks independently, from its own answer.
+  assert.equal(snapshot.rank.week.tokenRank, 1)
+  assert.equal(snapshot.rank.week.spendRank, 3)
+  assert.equal(snapshot.rank.week.total, 3)
 
   const absent = buildSnapshot(
     input({
@@ -158,23 +294,24 @@ test('ranks by tokens and by spend, with — and an overflow marker for absent a
   )
   assert.equal(absent.rank.today.tokenRank, null)
   assert.equal(absent.rank.today.spend, null)
-  assert.equal(absent.rank.today.overflow, false)
+  // The answer's own length is kept, so the panel can show "— / 1" instead of a bare dash.
+  assert.equal(absent.rank.today.total, 1)
 
-  const capped = Array.from({ length: 100 }, (_, index) => ({
+  // The endpoint decides how many rows to return; the model reports that count as-is.
+  const long = Array.from({ length: 107 }, (_, index) => ({
     username: `u${index}`,
     total_tokens: 1000 - index,
     total_spend: 72
   }))
-  const over = buildSnapshot(
+  const list = buildSnapshot(
     input({
-      leaderboard: { leaderboard: capped },
+      leaderboard: { leaderboard: long },
       monthLeaderboard: { leaderboard: [] },
       username: 'me'
     })
   )
-  assert.equal(over.rank.today.tokenRank, null)
-  assert.equal(over.rank.today.overflow, true)
-  assert.equal(over.rank.today.total, 100)
+  assert.equal(list.rank.today.tokenRank, null)
+  assert.equal(list.rank.today.total, 107)
 })
 
 test('compact numbers and money', () => {

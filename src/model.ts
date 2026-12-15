@@ -6,15 +6,28 @@ export const SITE_TIME_ZONE = 'Asia/Shanghai'
 /** Money values throughout this module are yuan. */
 export type ModelShare = { name: string; spend: number; share: number }
 
-/** The site returns at most this many leaderboard rows. */
-export const BOARD_CAP = 100
+/** One model window (today, this week or the month to date). */
+export type ModelShares = { today: ModelShare[]; week: ModelShare[]; month: ModelShare[] }
 
-/** One leaderboard window (today or the month), with the account's own two ranks. */
+/** One caller, from the `client` field of the usage rows (`DeepSeek Harness`, `OMP`, ...),
+ *  with its share of both the money and the tokens spent in that window. */
+export type ClientShare = {
+  name: string
+  spend: number
+  tokens: number
+  /** share of the window's spend, one decimal */
+  spendShare: number
+  /** share of the window's tokens, one decimal */
+  tokenShare: number
+}
+
+/** One caller window (today, this week or the month to date), each capped at 5 plus `其他`. */
+export type ClientShares = { today: ClientShare[]; week: ClientShare[]; month: ClientShare[] }
+
+/** One leaderboard window (today, the week or the month), with the account's own two ranks. */
 export type BoardSummary = {
-  /** Rows the endpoint returned. */
+  /** Rows the endpoint returned; the panel shows the count even when the account is absent. */
   total: number
-  /** The list hit the endpoint's cap, so an absent account could be below it. */
-  overflow: boolean
   /** The account's own token count, when it is in the list. */
   tokens: number | null
   /** The account's own spend in yuan, when it is in the list. */
@@ -22,7 +35,7 @@ export type BoardSummary = {
   tokenRank: number | null
   spendRank: number | null
 }
-export type RankSummary = { today: BoardSummary; month: BoardSummary }
+export type RankSummary = { today: BoardSummary; week: BoardSummary; month: BoardSummary }
 
 export type UsageSnapshot = {
   fetchedAt: number
@@ -40,7 +53,9 @@ export type UsageSnapshot = {
   today: { tokens: number; spend: number }
   month: { startDate: string; endDate: string; requests: number; tokens: number; spend: number }
   /** The month's models, highest spend first, capped at 5 plus an `其他` row. */
-  models: ModelShare[]
+  models: ModelShares
+  /** The month's callers, highest spend first, capped at 5 plus an `其他` row. */
+  clients: ClientShares
   rank: RankSummary
 }
 
@@ -52,6 +67,8 @@ export type UsageResult =
 export type DateWindow = {
   /** The site's today, `YYYY-MM-DD`. */
   today: string
+  /** Monday of the site's current week, `YYYY-MM-DD`. */
+  weekStart: string
   /** First day of the site's current month. */
   monthStart: string
 }
@@ -83,10 +100,30 @@ export function siteDate(ms: number, timeZone: string = SITE_TIME_ZONE): string 
   return `${part('year')}-${part('month')}-${part('day')}`
 }
 
-/** Today and the current month's first day for the instant `now`. */
+/** The Monday of the week that contains `date`; both are `YYYY-MM-DD`.
+ *  Weeks run Monday 00:00 to Sunday 24:00, so Sunday steps back six days. */
+export function weekStartOf(date: string): string {
+  const ms = Date.parse(`${date}T00:00:00Z`)
+  if (!Number.isFinite(ms)) return date
+  // getUTCDay(): 0 = Sunday .. 6 = Saturday; a Monday steps back 0 days.
+  const back = (new Date(ms).getUTCDay() + 6) % 7
+  return new Date(ms - back * 86_400_000).toISOString().slice(0, 10)
+}
+
+/** Today, the week's Monday and the month's first day for the instant `now`. */
 export function dateWindow(now: number, timeZone: string = SITE_TIME_ZONE): DateWindow {
   const today = siteDate(now, timeZone)
-  return { today, monthStart: `${today.slice(0, 7)}-01` }
+  return {
+    today,
+    weekStart: weekStartOf(today),
+    monthStart: `${today.slice(0, 7)}-01`
+  }
+}
+
+/** The earlier of the month's first day and the week's Monday: a week that spans two
+ *  months needs its earlier days as well, or the week window would start short. */
+export function reportStart(window: DateWindow): string {
+  return window.weekStart < window.monthStart ? window.weekStart : window.monthStart
 }
 
 /** `reset_at` (ISO instant, or a bare date) as a site date; null when unreadable. */
@@ -180,6 +217,8 @@ export type BuildSnapshotInput = {
   /** `/api/analytics/console/usage` rows for the month to date. */
   monthUsage: unknown
   leaderboard: unknown
+  /** `/api/leaderboard` rows for the current week (Monday to today). */
+  weekLeaderboard: unknown
   monthLeaderboard: unknown
   /** The signed-in account's username, to find its leaderboard row. */
   username?: string
@@ -203,33 +242,110 @@ export function buildSnapshot(input: BuildSnapshotInput): UsageSnapshot {
   const usagePayload = asRecord(input.monthUsage).rows
   const rows: unknown[] = Array.isArray(usagePayload) ? usagePayload : []
 
-  const modelTotals = new Map<string, number>()
-  let modelSum = 0
+  const monthSpend = numOr(rawMonth.total_spend)
+
+  // Every row carries a date, a model and a caller, so one answer feeds both breakdowns
+  // in all three windows: today, the site week (Monday on) and the month to date.
+  type UsageRow = { date: string; model: string; client: string; spend: number; tokens: number }
+  const usageRows: UsageRow[] = []
   for (const row of rows) {
     const record = asRecord(row)
-    const name = typeof record.model === 'string' ? record.model.trim() : ''
+    const model = typeof record.model === 'string' ? record.model.trim() : ''
+    const client = typeof record.client === 'string' ? record.client.trim() : ''
     const spend = Math.max(0, numOr(record.cost))
-    if (!name || spend <= 0) continue
-    modelTotals.set(name, (modelTotals.get(name) ?? 0) + spend)
-    modelSum += spend
+    const tokens = Math.max(0, numOr(record.tokens))
+    // A row whose spend rounds to ¥0.00 would only add a blank line to either breakdown.
+    if ((!model && !client) || spend < 0.005) continue
+    const date = typeof record.date === 'string' ? record.date.trim() : ''
+    usageRows.push({ date, model, client, spend, tokens })
   }
-  const monthSpend = numOr(rawMonth.total_spend)
-  const shareBase = monthSpend > 0 ? monthSpend : modelSum > 0 ? modelSum : 1
-  const ranked = [...modelTotals.entries()].sort((a, b) => b[1] - a[1])
-  const top = ranked.slice(0, 5)
-  const rest = ranked.slice(5).reduce((sum, [, amount]) => sum + amount, 0)
-  const models: ModelShare[] = top.map(([name, value]) => ({
-    name,
-    spend: value,
-    share: round1((value / shareBase) * 100)
-  }))
-  if (rest > 0) {
-    models.push({ name: '其他', spend: rest, share: round1((rest / shareBase) * 100) })
+
+  /** Rows from `startDate` to today; a null `startDate` means the whole answer. */
+  const withinWindow = (startDate: string | null): UsageRow[] =>
+    startDate === null
+      ? usageRows
+      : usageRows.filter((row) => row.date >= startDate && row.date <= window.today)
+
+  /** One name's rows summed, highest spend first. */
+  const groupBy = (
+    inside: UsageRow[],
+    key: 'model' | 'client'
+  ): [string, { spend: number; tokens: number }][] => {
+    const totals = new Map<string, { spend: number; tokens: number }>()
+    for (const row of inside) {
+      const name = row[key]
+      if (!name) continue
+      const entry = totals.get(name) ?? { spend: 0, tokens: 0 }
+      entry.spend += row.spend
+      entry.tokens += row.tokens
+      totals.set(name, entry)
+    }
+    return [...totals.entries()].sort((a, b) => b[1].spend - a[1].spend)
+  }
+
+  /** Models of one window, highest spend first, capped at 5 plus `其他`. */
+  const modelShares = (startDate: string | null): ModelShare[] => {
+    const grouped = groupBy(withinWindow(startDate), 'model')
+    const total = grouped.reduce((sum, [, entry]) => sum + entry.spend, 0)
+    const base = total > 0 ? total : 1
+    const top = grouped.slice(0, 5)
+    const tail = grouped.slice(5).reduce((sum, [, entry]) => sum + entry.spend, 0)
+    const list: ModelShare[] = top.map(([name, entry]) => ({
+      name,
+      spend: entry.spend,
+      share: round1((entry.spend / base) * 100)
+    }))
+    if (tail > 0) list.push({ name: '其他', spend: tail, share: round1((tail / base) * 100) })
+    return list
+  }
+
+  const models: ModelShares = {
+    today: modelShares(window.today),
+    week: modelShares(window.weekStart),
+    // Bounded by the month: a week that spans two months also returns last month's rows.
+    month: modelShares(window.monthStart)
+  }
+
+  /** Callers of one window, highest spend first, capped at 5 plus `其他`,
+   *  each with its share of that window's spend and of its tokens. */
+  const clientShares = (startDate: string | null): ClientShare[] => {
+    const grouped = groupBy(withinWindow(startDate), 'client')
+    const spendTotal = grouped.reduce((sum, [, entry]) => sum + entry.spend, 0)
+    const tokenTotal = grouped.reduce((sum, [, entry]) => sum + entry.tokens, 0)
+    const spendBase = spendTotal > 0 ? spendTotal : 1
+    const tokenBase = tokenTotal > 0 ? tokenTotal : 1
+    const share = (name: string, entry: { spend: number; tokens: number }): ClientShare => ({
+      name,
+      spend: entry.spend,
+      tokens: entry.tokens,
+      spendShare: round1((entry.spend / spendBase) * 100),
+      tokenShare: round1((entry.tokens / tokenBase) * 100)
+    })
+    const top = grouped.slice(0, 5)
+    const tail = grouped
+      .slice(5)
+      .reduce(
+        (sum, [, entry]) => ({
+          spend: sum.spend + entry.spend,
+          tokens: sum.tokens + entry.tokens
+        }),
+        { spend: 0, tokens: 0 }
+      )
+    const list = top.map(([name, entry]) => share(name, entry))
+    if (tail.spend > 0) list.push(share('其他', tail))
+    return list
+  }
+
+  const clients: ClientShares = {
+    today: clientShares(window.today),
+    week: clientShares(window.weekStart),
+    month: clientShares(window.monthStart)
   }
 
   const username = (input.username ?? '').trim()
   const rank: RankSummary = {
     today: boardSummary(input.leaderboard, username),
+    week: boardSummary(input.weekLeaderboard, username),
     month: boardSummary(input.monthLeaderboard, username)
   }
 
@@ -253,6 +369,7 @@ export function buildSnapshot(input: BuildSnapshotInput): UsageSnapshot {
       spend: monthSpend
     },
     models,
+    clients,
     rank
   }
 }
@@ -282,7 +399,6 @@ function boardSummary(raw: unknown, username: string): BoardSummary {
   }
   return {
     total: entries.length,
-    overflow: entries.length >= BOARD_CAP,
     tokens: ownIndex >= 0 ? entries[ownIndex].tokens : null,
     spend: ownIndex >= 0 ? entries[ownIndex].spend : null,
     tokenRank: rankFor((entry) => entry.tokens),
@@ -302,7 +418,13 @@ export function isSnapshot(value: unknown): value is UsageSnapshot {
     typeof asRecord(record.today).tokens === 'number' &&
     typeof asRecord(record.today).spend === 'number' &&
     typeof month.startDate === 'string' &&
-    Array.isArray(record.models) &&
-    record.models.every((model) => typeof asRecord(model).name === 'string')
+    ['models', 'clients'].every((field) =>
+      ['today', 'week', 'month'].every((key) => {
+        const list = asRecord(asRecord(record)[field])[key]
+        return (
+          Array.isArray(list) && list.every((entry) => typeof asRecord(entry).name === 'string')
+        )
+      })
+    )
   )
 }

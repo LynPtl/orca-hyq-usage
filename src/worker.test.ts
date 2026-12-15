@@ -73,16 +73,35 @@ function dataAnswer(url: string): Response {
         {
           date: window.today,
           model: 'deepseek-flash',
+          client: 'OMP',
           calls: 1,
           tokens: 214_000_000,
           cost: 14.4,
+          failed: 0
+        },
+        {
+          date: window.today,
+          model: 'deepseek-flash',
+          client: 'Pi',
+          calls: 2,
+          tokens: 100_000_000,
+          cost: 5.6,
           failed: 0
         }
       ]
     })
   }
   if (url.includes('/api/leaderboard')) {
-    if (url.includes('start_date=')) {
+    // The week and the month both pass `start_date`; match the exact date, not the parameter.
+    if (url.includes(`start_date=${window.weekStart}`)) {
+      return jsonResponse({
+        leaderboard: [
+          { username: 'fengkewei', total_tokens: 750, total_spend: 260 },
+          { username: 'other', total_tokens: 900, total_spend: 200 }
+        ]
+      })
+    }
+    if (url.includes(`start_date=${window.monthStart}`)) {
       return jsonResponse({
         leaderboard: [
           { username: 'fengkewei', total_tokens: 500, total_spend: 72 },
@@ -120,14 +139,25 @@ test('usage.get answers the whole snapshot after one login, keyed by the api_key
     assert.equal(snapshot.account.usedPercent, 10)
     assert.equal(snapshot.month.requests, 8357)
     assert.equal(snapshot.today.spend, 108.3525)
-    assert.equal(snapshot.models[0].name, 'deepseek-flash')
+    assert.equal(snapshot.models.month[0].name, 'deepseek-flash')
+    // Both rows already carry the caller and a date, so one request feeds every window.
+    assert.equal(snapshot.clients.month.length, 2)
+    assert.equal(snapshot.clients.month[0].name, 'OMP')
+    assert.equal(snapshot.clients.month[0].spend, 14.4)
+    assert.equal(snapshot.clients.month[0].tokens, 214_000_000)
+    assert.equal(snapshot.clients.month[1].name, 'Pi')
+    assert.equal(snapshot.clients.today.length, 2)
     assert.equal(snapshot.rank.today.total, 2)
     assert.equal(snapshot.rank.today.tokenRank, 1)
     assert.equal(snapshot.rank.today.spendRank, 2)
     assert.equal(snapshot.rank.month.tokenRank, 2)
     assert.equal(snapshot.rank.month.spendRank, 2)
+    // The week ranks from its own answer: 2nd by tokens, 1st by spend.
+    assert.equal(snapshot.rank.week.total, 2)
+    assert.equal(snapshot.rank.week.tokenRank, 2)
+    assert.equal(snapshot.rank.week.spendRank, 1)
 
-    assert.equal(fake.calls.length, 7)
+    assert.equal(fake.calls.length, 8)
     const window = dateWindow(Date.now())
     const monthCall = fake.calls.find(
       (call) =>
@@ -153,13 +183,20 @@ test('usage.get answers the whole snapshot after one login, keyed by the api_key
       fake.calls.some(
         (call) =>
           call.url.includes('/api/leaderboard') &&
+          call.url.includes(`start_date=${window.weekStart}`)
+      )
+    )
+    assert.ok(
+      fake.calls.some(
+        (call) =>
+          call.url.includes('/api/leaderboard') &&
           call.url.includes(`start_date=${window.monthStart}`)
       )
     )
 
     // The snapshot is cached (storage:own) and never holds the password.
     const cached = JSON.stringify(host.data().storage)
-    assert.match(cached, /"version":3/)
+    assert.match(cached, /"version":7/)
     assert.equal(cached.includes(PASSWORD), false)
     assert.deepEqual(worker.logs, [])
   } finally {
@@ -294,7 +331,7 @@ test('a failed refresh answers the cached snapshot as stale', async () => {
   const snapshot = sampleSnapshot()
   const host = mockHost({
     secrets: { username: 'fengkewei', password: PASSWORD },
-    storage: { lastSnapshot: { version: 3, snapshot } }
+    storage: { lastSnapshot: { version: 7, snapshot } }
   })
   const worker = await mountWorker(main, { host })
   const fake = stubFetch((url) => {

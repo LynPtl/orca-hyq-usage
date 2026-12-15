@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "hyq-usage",
   "name": "HYQ 用量",
-  "version": "0.2.2",
-  "description": "在右侧栏查看 HYQ AI 的本月支出、月度额度、模型拆分与站内排名。",
+  "version": "0.2.3",
+  "description": "在右侧栏查看 HYQ AI 的本月支出、月度额度，以及按模型、调用端与站内排名的日/周/月用量。",
   "engines": {
     "orca": ">=1.4.246"
   },

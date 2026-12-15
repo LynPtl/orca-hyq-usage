@@ -6,6 +6,7 @@ import {
   buildSnapshot,
   dateWindow,
   isSnapshot,
+  reportStart,
   type UsageResult,
   type UsageSnapshot
 } from './model'
@@ -14,7 +15,7 @@ const ORIGIN = 'https://ohmyai.hyqubit.com'
 const API = `${ORIGIN}/api`
 const TIMEOUT_MS = 20_000
 const CACHE_KEY = 'lastSnapshot'
-const CACHE_VERSION = 3
+const CACHE_VERSION = 7
 
 class MissingCredentialsError extends Error {}
 
@@ -153,8 +154,8 @@ async function authedGet(orca: OrcaWorkerApi, session: Session, path: string): P
 }
 
 /** Month-to-date window for the usage report, which takes ISO instants rather than dates. */
-function usageRange(monthStart: string, now: number): string {
-  const startAt = new Date(`${monthStart}T00:00:00+08:00`).toISOString()
+function usageRange(startDate: string, now: number): string {
+  const startAt = new Date(`${startDate}T00:00:00+08:00`).toISOString()
   const endAt = new Date(now).toISOString()
   return `start_at=${encodeURIComponent(startAt)}&end_at=${encodeURIComponent(endAt)}`
 }
@@ -162,7 +163,7 @@ function usageRange(monthStart: string, now: number): string {
 async function collectUsage(orca: OrcaWorkerApi, session: Session): Promise<UsageSnapshot> {
   const now = Date.now()
   const window = dateWindow(now)
-  const [account, todayStats, monthStats, monthUsage, todayBoard, monthBoard] =
+  const [account, todayStats, monthStats, monthUsage, todayBoard, weekBoard, monthBoard] =
     await Promise.all([
       authedGet(orca, session, '/account'),
       authedGet(orca, session, `/logs/stats?start_date=${window.today}&end_date=${window.today}`),
@@ -171,8 +172,13 @@ async function collectUsage(orca: OrcaWorkerApi, session: Session): Promise<Usag
         session,
         `/logs/stats?start_date=${window.monthStart}&end_date=${window.today}`
       ),
-      authedGet(orca, session, `/analytics/console/usage?${usageRange(window.monthStart, now)}`),
+      authedGet(orca, session, `/analytics/console/usage?${usageRange(reportStart(window), now)}`),
       authedGet(orca, session, '/leaderboard?days=1'),
+      authedGet(
+        orca,
+        session,
+        `/leaderboard?start_date=${window.weekStart}&end_date=${window.today}`
+      ),
       authedGet(
         orca,
         session,
@@ -187,6 +193,7 @@ async function collectUsage(orca: OrcaWorkerApi, session: Session): Promise<Usag
     monthStats,
     monthUsage,
     leaderboard: todayBoard,
+    weekLeaderboard: weekBoard,
     monthLeaderboard: monthBoard,
     username
   })

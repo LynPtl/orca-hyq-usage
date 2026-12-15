@@ -25,8 +25,9 @@ test('renders the worker snapshot in one pass', async () => {
     assert.ok(view.find({ text: /1\.24G/ }))
     assert.ok(view.find({ text: '2 / 56' }))
     assert.ok(view.find({ text: '9 / 56' }))
-    assert.ok(view.find({ text: '4 / 100' }))
-    assert.ok(view.find({ text: '8 / 100' }))
+    // Each block opens on today; the week and month answers stay behind their tabs.
+    assert.equal(view.find({ text: '3 / 78' }), null)
+    assert.equal(view.find({ text: '4 / 100' }), null)
     // Ranks carry only the rank; the amounts live in the stats row.
     assert.equal(view.find({ text: '206.9M' }), null)
     assert.equal(view.find({ text: '1.29G' }), null)
@@ -34,8 +35,14 @@ test('renders the worker snapshot in one pass', async () => {
     assert.ok(stats)
     const items = stats.props.items as { label: string; value: string }[]
     assert.ok(items.some((item) => item.label === '今日支出' && item.value === '¥20.86'))
+    // Both breakdowns open on today: that window's models and that window's callers.
     assert.ok(view.find({ text: 'deepseek/deepseek-flash' }))
-    assert.ok(view.find({ text: '¥44.80 · 43.2%' }))
+    assert.ok(view.find({ text: '¥12.40 · 62.0%' }))
+    assert.ok(view.find({ text: '按调用端' }))
+    assert.ok(view.find({ text: 'OMP' }))
+    assert.ok(view.find({ text: '¥8.40 · 47.5%' }))
+    assert.ok(view.find({ text: '120M · 45.2%' }))
+    assert.ok(view.find({ text: 'DeepSeek Harness' }))
     assert.ok(view.find({ text: '更换账号' }))
     assert.equal(calls, 1)
 
@@ -44,6 +51,32 @@ test('renders the worker snapshot in one pass', async () => {
 
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.refusals, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('an absent account shows the board length beside a dash', async () => {
+  const ready = sampleSnapshot()
+  const host = mockHost({
+    requests: {
+      'usage.get': () => ({
+        kind: 'ok',
+        snapshot: sampleSnapshot({
+          rank: {
+            today: { total: 107, tokens: null, spend: null, tokenRank: null, spendRank: null },
+            week: ready.rank.week,
+            month: ready.rank.month
+          }
+        })
+      })
+    }
+  })
+  const view = await mount(panel, { host })
+  try {
+    // The length is reported instead of a guessed cap, so the reader knows how many rows were ranked.
+    assert.ok(view.find({ text: '— / 107' }))
+    assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()
   }

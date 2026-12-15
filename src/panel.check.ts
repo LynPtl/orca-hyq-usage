@@ -33,21 +33,21 @@ export default defineCheck({
       'usage.get': () => ({ kind: 'ok', snapshot: overBudget })
     }
   },
-  排名截断: {
+  不在榜: {
     requests: {
       'usage.get': () => ({
         kind: 'ok',
         snapshot: sampleSnapshot({
           rank: {
             today: {
-              total: 100,
-              overflow: true,
+              total: 107,
               tokens: null,
               spend: null,
               tokenRank: null,
               spendRank: null
             },
-            month: ready.rank.month
+            month: ready.rank.month,
+            week: ready.rank.week
           }
         })
       })

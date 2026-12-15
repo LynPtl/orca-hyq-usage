@@ -19,7 +19,10 @@ import {
   shell,
   Spinner,
   Stack,
+  Tab,
+  Tabs,
   Text,
+  type OrcaNode,
   type PanelContext,
   type Tone
 } from 'orca'
@@ -31,6 +34,8 @@ import {
   formatMoney,
   formatPercent,
   type BoardSummary,
+  type ClientShare,
+  type ModelShare,
   type UsageResult,
   type UsageSnapshot
 } from './model'
@@ -56,6 +61,10 @@ const formUsername = atom('')
 const formPassword = atom('')
 const formBusy = atom(false)
 const formError = atom<string | null>(null)
+/** Each block shows one window; today is the narrowest and the default. */
+const modelWindow = atom('today')
+const clientWindow = atom('today')
+const rankWindow = atom('today')
 
 let lastFetchedAt = 0
 let panelSignal: AbortSignal | undefined
@@ -213,6 +222,40 @@ export function setup(ctx: PanelContext): void {
   })
 }
 
+function ClientList(props: { clients: ClientShare[] }) {
+  if (props.clients.length === 0) {
+    return (
+      <Text size="xs" muted>
+        该区间还没有调用端用量
+      </Text>
+    )
+  }
+  return (
+    <Stack gap="sm">
+      {props.clients.map((client) => (
+        <Stack key={client.name} gap="none">
+          <Row justify="between" gap="xs">
+            <Text size="sm" truncate>
+              {client.name}
+            </Text>
+            <Text size="xs" muted>
+              {`${formatMoney(client.spend)} · ${client.spendShare.toFixed(1)}%`}
+            </Text>
+          </Row>
+          <Row justify="between" gap="xs">
+            <Text size="xs" muted>
+              Tokens
+            </Text>
+            <Text size="xs" muted>
+              {`${formatCompactTokens(client.tokens)} · ${client.tokenShare.toFixed(1)}%`}
+            </Text>
+          </Row>
+        </Stack>
+      ))}
+    </Stack>
+  )
+}
+
 function SectionTitle(props: { title: string; hint?: string }) {
   return (
     <Row justify="between" align="center" gap="sm">
@@ -228,17 +271,16 @@ function SectionTitle(props: { title: string; hint?: string }) {
   )
 }
 
+/** `2 / 56` when the account is on the board, `— / 56` when the answer did not include it. */
 function rankText(rank: number | null, board: BoardSummary): string {
   if (rank !== null) return `${rank} / ${board.total}`
-  return board.overflow ? `${board.total}+` : '—'
+  return board.total > 0 ? `— / ${board.total}` : '—'
 }
 
-function RankBoard(props: { title: string; board: BoardSummary }) {
+/** The account's two ranks for one window. */
+function RankBoard(props: { board: BoardSummary }) {
   return (
     <Stack gap="none">
-      <Text size="xs" muted>
-        {props.title}
-      </Text>
       <Row justify="between" align="center" gap="sm">
         <Text size="sm">Token 排名</Text>
         <Text size="sm" muted>
@@ -251,6 +293,62 @@ function RankBoard(props: { title: string; board: BoardSummary }) {
           {rankText(props.board.spendRank, props.board)}
         </Text>
       </Row>
+    </Stack>
+  )
+}
+
+/** The three-window switcher shared by the model, caller and leaderboard blocks. */
+function WindowTabs(props: {
+  label: string
+  value: string
+  onChange: (next: string) => void
+  today: OrcaNode
+  week: OrcaNode
+  month: OrcaNode
+}) {
+  return (
+    <Tabs label={props.label} value={props.value} onChange={props.onChange}>
+      <Tab value="today" label="今日">
+        {props.today}
+      </Tab>
+      <Tab value="week" label="本周">
+        {props.week}
+      </Tab>
+      <Tab value="month" label="本月">
+        {props.month}
+      </Tab>
+    </Tabs>
+  )
+}
+
+/** The window's models, highest spend first, each with its share of the window. */
+function ModelList(props: { models: ModelShare[] }) {
+  if (props.models.length === 0) {
+    return (
+      <Text size="xs" muted>
+        该区间还没有模型用量
+      </Text>
+    )
+  }
+  return (
+    <Stack gap="sm">
+      {props.models.map((model) => (
+        <Stack key={model.name} gap="none">
+          <Row justify="between" gap="xs">
+            <Text size="sm" truncate>
+              {model.name}
+            </Text>
+            <Text size="xs" muted>
+              {`${formatMoney(model.spend)} · ${model.share.toFixed(1)}%`}
+            </Text>
+          </Row>
+          <Progress
+            label={`${model.name} 占比`}
+            labelHidden
+            value={Math.min(100, Math.max(0, model.share))}
+          />
+        </Stack>
+      ))}
     </Stack>
   )
 }
@@ -369,38 +467,43 @@ function UsageView(props: {
       <Separator />
 
       <Stack gap="sm">
-        <SectionTitle title="按模型 · 本月" hint={formatMoney(value.month.spend)} />
-        {value.models.length === 0 ? (
-          <Text size="xs" muted>
-            本月还没有模型用量
-          </Text>
-        ) : (
-          value.models.map((model) => (
-            <Stack key={model.name} gap="none">
-              <Row justify="between" gap="xs">
-                <Text size="sm" truncate>
-                  {model.name}
-                </Text>
-                <Text size="xs" muted>
-                  {`${formatMoney(model.spend)} · ${model.share.toFixed(1)}%`}
-                </Text>
-              </Row>
-              <Progress
-                label={`${model.name} 占比`}
-                labelHidden
-                value={Math.min(100, Math.max(0, model.share))}
-              />
-            </Stack>
-          ))
-        )}
+        <SectionTitle title="按模型" />
+        <WindowTabs
+          label="模型区间"
+          value={read(modelWindow)}
+          onChange={(next) => set(modelWindow, next)}
+          today={<ModelList models={value.models.today} />}
+          week={<ModelList models={value.models.week} />}
+          month={<ModelList models={value.models.month} />}
+        />
+      </Stack>
+
+      <Separator />
+
+      <Stack gap="sm">
+        <SectionTitle title="按调用端" />
+        <WindowTabs
+          label="调用端区间"
+          value={read(clientWindow)}
+          onChange={(next) => set(clientWindow, next)}
+          today={<ClientList clients={value.clients.today} />}
+          week={<ClientList clients={value.clients.week} />}
+          month={<ClientList clients={value.clients.month} />}
+        />
       </Stack>
 
       <Separator />
 
       <Stack gap="sm">
         <SectionTitle title="站内排名" />
-        <RankBoard title="今日" board={value.rank.today} />
-        <RankBoard title="本月" board={value.rank.month} />
+        <WindowTabs
+          label="排名区间"
+          value={read(rankWindow)}
+          onChange={(next) => set(rankWindow, next)}
+          today={<RankBoard board={value.rank.today} />}
+          week={<RankBoard board={value.rank.week} />}
+          month={<RankBoard board={value.rank.month} />}
+        />
       </Stack>
 
       {props.problem ? <FailureNotice problem={props.problem} retrying={props.retrying} /> : null}
