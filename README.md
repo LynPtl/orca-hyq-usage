@@ -5,8 +5,8 @@
 ## 显示内容
 
 - **本月支出**：`/api/account` 的 `spend_rmb`（人民币，本月累计）；`budget_rmb` 是月度额度，`已用 = spend_rmb / budget_rmb`。`reset_at` 显示为「额度重置」日期。
-- **今日 Tokens / 今日支出 / 本月调用 / 本月 Tokens**：`/api/logs/stats`，今日窗口是今天，本月窗口是当月 1 日到今天（站点时区 `Asia/Shanghai`）；今日支出即今日 `total_spend`（人民币）。
-- **按模型 / 按调用端**：`/api/analytics/console/usage` 一次拿回 `rows`（起点取「当月 1 日」与「本周一」中较早的一个，以免跨月的周缺头几天），每行带 `date`、`model`、`client`。面板用 `rows[].date` 在本地切出今日、本周（周一起）与本月三个窗口，两块都用 Tabs 切换、默认今日。「按模型」按 `model` 汇总 `rows[].cost`；「按调用端」按 `client` 汇总（站点上的 `DeepSeek Harness`、`OMP` 等），同时显示消费与 Token 两项占比。占比分母取该窗口自身的合计，因此同一窗口内的占比之和为 100%；两块都是前 5 名 + 「其他」，消费四舍五入为 ¥0.00 的行不展示。
+- **今日 Tokens / 今日支出 / 本月调用 / 本月 Tokens**：由下面 `/api/analytics/console/usage` 的原始 `rows` 汇总：今日取 `date === 今天` 的行，本月取当月 1 日到今天（含）的行，分别累加 `cost`（人民币）、`tokens` 与 `calls`。合计在明细过滤之前按原始行求和，因此消费四舍五入为 ¥0.00 或缺少 `model` / `client` 的行仍计入总数；今日/本月窗口按站点时区 `Asia/Shanghai` 计算。
+- **按模型 / 按调用端**：`/api/analytics/console/usage` 一次拿回 `rows`（起点取「当月 1 日」与「本周一」中较早的一个，以免跨月的周缺头几天），每行带 `date`、`model`、`client`。面板用 `rows[].date` 在本地切出今日、本周（周一起）与本月三个窗口，两块都用 Tabs 切换、默认今日。「按模型」按 `model` 汇总 `rows[].cost`；「按调用端」按 `client` 汇总（站点上的 `DeepSeek Harness`、`OMP` 等），同时显示消费与 Token 两项占比。占比分母取该窗口自身的合计，因此同一窗口内的占比之和为 100%；两块都是前 5 名 + 「其他」，消费四舍五入为 ¥0.00 或缺少名称的行不展示（只影响明细列表，不影响顶部合计）。
 - **站内排名**：今日（`?days=1`）、本周（`start_date`=本周一、`end_date`=今天）与本月（`start_date`=当月 1 日、`end_date`=今天）三个窗口用 Tabs 切换，默认今日；每个窗口各显示 `Token 排名` 与 `花费排名`（`n / 总数`）。周按自然周计算（周一 00:00 至周日 24:00，按站点时区），周内只统计到今天。名次按 `total_tokens` / `total_spend` 降序找登录 `username` 的 `index + 1`；自己不在返回列表时显示 `— / 返回条数`（面板不再猜测榜单上限）。排名区不再重复展示 Tokens 与金额，它们只在统计行出现一次。
 - 打开时拉一次；可见时每 5 分钟自动刷新（面板隐藏时不发请求），底部有手动刷新和最后更新时间。
 - 连接失败、超时、429 或 5xx 时自动重试，依次等 2/5/15 秒、最多 3 次；面板隐藏时暂停，回到可见后继续。401/403/404 等请求错误不重试，手动刷新会重置重试次数。
@@ -27,7 +27,7 @@ orca plugin dev request local.hyq-usage usage.clearCredentials
 
 - 全站统一用**人民币（¥）**，面板不再做汇率换算。
 - 账户卡取 `/api/account` 的 `spend_rmb` / `budget_rmb`，百分比只用这两个数；接口里遗留的美元 `spend` / `budget` 字段忽略。
-- `/api/logs/*`、`/api/analytics/*` 与 `/api/leaderboard` 的金额本身就是人民币，直接展示。
+- `/api/account` 的 `spend_rmb` / `budget_rmb`、`/api/analytics/*` 与 `/api/leaderboard` 的金额本身就是人民币，直接展示。
 - 不做本地推算或插值：`spend_rmb` 由服务端逐步累加，面板只展示请求那一刻的值，并显示最后更新时间。
 - 日期窗口按 `Asia/Shanghai` 计算（站点前端同样固定该时区），跨月/跨年由 `dateWindow` 处理。
 
@@ -56,9 +56,9 @@ orca plugin shot local.hyq-usage --panel orca-hyq-usage --width 320
 
 ## 已知限制
 
-- 今日支出取 `/api/logs/stats` 今日窗口的 `total_spend`（人民币），与模型金额同口径。
+- 今日/本月合计与两个明细列表共用同一份 `/api/analytics/console/usage` 行；合计包含全部原始行，明细会过滤零额行，因此明细金额之和可能略低于顶部合计。
 - `budget_rmb` 为 `null` 或 `0` 时不计算百分比，显示「月度额度未设置」。
-- 按模型只展示金额与占比；`/api/analytics/console/usage` 行里的调用次数不进入面板。
+- 按模型只展示金额与占比，按调用端展示金额与 Token 占比；行的 `calls` 只计入顶部「本月调用」，不细分到模型或调用端。
 - 榜单只返回有限条数（实测今日 50 条、本月 107 条），自己不在其中时名次显示 `— / 返回条数`：既可能是零用量，也可能是排在返回条数之后，面板无法区分。
 - 3 次自动重试都失败后回到 5 分钟周期；再点「刷新」会重新获得 3 次重试。
 - 周一当天打开面板时，本周榜与今日榜的时间窗口相同，两块数字会一样；随周内用量累积才拉开差异。

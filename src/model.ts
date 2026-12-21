@@ -212,8 +212,6 @@ function numberOrNull(value: unknown): number | null {
 export type BuildSnapshotInput = {
   now: number
   account: unknown
-  todayStats: unknown
-  monthStats: unknown
   /** `/api/analytics/console/usage` rows for the month to date. */
   monthUsage: unknown
   leaderboard: unknown
@@ -225,8 +223,8 @@ export type BuildSnapshotInput = {
   timeZone?: string
 }
 
-/** Turns raw `/api/account`, `/api/logs/stats`, `/api/analytics/console/usage` and
- *  `/api/leaderboard` answers into the one object the panel renders. */
+/** Turns raw `/api/account`, `/api/analytics/console/usage` and `/api/leaderboard`
+ *  answers into the one object the panel renders. */
 export function buildSnapshot(input: BuildSnapshotInput): UsageSnapshot {
   const window = dateWindow(input.now, input.timeZone)
 
@@ -236,29 +234,52 @@ export function buildSnapshot(input: BuildSnapshotInput): UsageSnapshot {
   const usedPercent =
     budget !== null && budget > 0 ? round1((spend / budget) * 100) : null
 
-  const rawToday = asRecord(input.todayStats)
-  const rawMonth = asRecord(input.monthStats)
-
   const usagePayload = asRecord(input.monthUsage).rows
   const rows: unknown[] = Array.isArray(usagePayload) ? usagePayload : []
 
-  const monthSpend = numOr(rawMonth.total_spend)
-
-  // Every row carries a date, a model and a caller, so one answer feeds both breakdowns
-  // in all three windows: today, the site week (Monday on) and the month to date.
-  type UsageRow = { date: string; model: string; client: string; spend: number; tokens: number }
+  // Every row carries a date and its own totals, so one answer feeds both breakdowns
+  // and the today/month totals in all three windows: today, the site week (Monday on)
+  // and the month to date.
+  type UsageRow = {
+    date: string
+    model: string
+    client: string
+    spend: number
+    tokens: number
+    calls: number
+  }
+  const rawRows: UsageRow[] = []
   const usageRows: UsageRow[] = []
   for (const row of rows) {
     const record = asRecord(row)
+    const date = typeof record.date === 'string' ? record.date.trim() : ''
     const model = typeof record.model === 'string' ? record.model.trim() : ''
     const client = typeof record.client === 'string' ? record.client.trim() : ''
     const spend = Math.max(0, numOr(record.cost))
     const tokens = Math.max(0, numOr(record.tokens))
-    // A row whose spend rounds to ¥0.00 would only add a blank line to either breakdown.
+    const calls = Math.max(0, numOr(record.calls))
+    const entry: UsageRow = { date, model, client, spend, tokens, calls }
+    // Totals include every raw row; only the breakdowns skip blank or ¥0.00 lines.
+    rawRows.push(entry)
     if ((!model && !client) || spend < 0.005) continue
-    const date = typeof record.date === 'string' ? record.date.trim() : ''
-    usageRows.push({ date, model, client, spend, tokens })
+    usageRows.push(entry)
   }
+
+  const sumRows = (inside: UsageRow[]): { spend: number; tokens: number; requests: number } => {
+    let spend = 0
+    let tokens = 0
+    let requests = 0
+    for (const row of inside) {
+      spend += row.spend
+      tokens += row.tokens
+      requests += row.calls
+    }
+    return { spend, tokens, requests }
+  }
+  const todayTotals = sumRows(rawRows.filter((row) => row.date === window.today))
+  const monthTotals = sumRows(
+    rawRows.filter((row) => row.date >= window.monthStart && row.date <= window.today)
+  )
 
   /** Rows from `startDate` to today; a null `startDate` means the whole answer. */
   const withinWindow = (startDate: string | null): UsageRow[] =>
@@ -358,15 +379,15 @@ export function buildSnapshot(input: BuildSnapshotInput): UsageSnapshot {
       resetDate: resetDateAt(rawAccount.reset_at, input.timeZone)
     },
     today: {
-      tokens: numOr(rawToday.total_tokens),
-      spend: numOr(rawToday.total_spend)
+      tokens: todayTotals.tokens,
+      spend: todayTotals.spend
     },
     month: {
       startDate: window.monthStart,
       endDate: window.today,
-      requests: numOr(rawMonth.total_requests),
-      tokens: numOr(rawMonth.total_tokens),
-      spend: monthSpend
+      requests: monthTotals.requests,
+      tokens: monthTotals.tokens,
+      spend: monthTotals.spend
     },
     models,
     clients,

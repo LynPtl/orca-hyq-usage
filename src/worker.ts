@@ -163,34 +163,25 @@ function usageRange(startDate: string, now: number): string {
 async function collectUsage(orca: OrcaWorkerApi, session: Session): Promise<UsageSnapshot> {
   const now = Date.now()
   const window = dateWindow(now)
-  const [account, todayStats, monthStats, monthUsage, todayBoard, weekBoard, monthBoard] =
-    await Promise.all([
-      authedGet(orca, session, '/account'),
-      authedGet(orca, session, `/logs/stats?start_date=${window.today}&end_date=${window.today}`),
-      authedGet(
-        orca,
-        session,
-        `/logs/stats?start_date=${window.monthStart}&end_date=${window.today}`
-      ),
-      authedGet(orca, session, `/analytics/console/usage?${usageRange(reportStart(window), now)}`),
-      authedGet(orca, session, '/leaderboard?days=1'),
-      authedGet(
-        orca,
-        session,
-        `/leaderboard?start_date=${window.weekStart}&end_date=${window.today}`
-      ),
-      authedGet(
-        orca,
-        session,
-        `/leaderboard?start_date=${window.monthStart}&end_date=${window.today}`
-      )
-    ])
+  const [account, monthUsage, todayBoard, weekBoard, monthBoard] = await Promise.all([
+    authedGet(orca, session, '/account'),
+    authedGet(orca, session, `/analytics/console/usage?${usageRange(reportStart(window), now)}`),
+    authedGet(orca, session, '/leaderboard?days=1'),
+    authedGet(
+      orca,
+      session,
+      `/leaderboard?start_date=${window.weekStart}&end_date=${window.today}`
+    ),
+    authedGet(
+      orca,
+      session,
+      `/leaderboard?start_date=${window.monthStart}&end_date=${window.today}`
+    )
+  ])
   const username = session.username ?? (await orca.secrets.get('username')) ?? undefined
   return buildSnapshot({
     now,
     account,
-    todayStats,
-    monthStats,
     monthUsage,
     leaderboard: todayBoard,
     weekLeaderboard: weekBoard,

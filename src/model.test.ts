@@ -21,17 +21,11 @@ function input(overrides: Partial<BuildSnapshotInput> = {}): BuildSnapshotInput 
   return {
     now: Date.parse('2026-12-09T04:00:00Z'),
     account: { budget_rmb: 1050, spend_rmb: 105.35, reset_at: '2027-01-01T00:00:00Z' },
-    todayStats: { total_requests: 1109, total_tokens: 214_000_000, total_spend: 21.6 },
-    monthStats: {
-      total_requests: 8357,
-      total_tokens: 1_238_345_598,
-      total_spend: CNY
-    },
     monthUsage: {
       rows: [
-        { model: 'deepseek-flash', client: 'OMP', cost: 46.2015, tokens: 400_000_000, date: '2026-12-09' },
-        { model: 'deepseek-flash', client: 'OMP', cost: 10, tokens: 100_000_000, date: '2026-12-09' },
-        { model: 'qwen-max', client: 'Pi', cost: 4.4, tokens: 50_000_000, date: '2026-12-09' }
+        { model: 'deepseek-flash', client: 'OMP', calls: 100, cost: 46.2015, tokens: 400_000_000, date: '2026-12-09' },
+        { model: 'deepseek-flash', client: 'OMP', calls: 20, cost: 10, tokens: 100_000_000, date: '2026-12-09' },
+        { model: 'qwen-max', client: 'Pi', calls: 5, cost: 4.4, tokens: 50_000_000, date: '2026-12-09' }
       ]
     },
     leaderboard: {
@@ -57,16 +51,20 @@ function input(overrides: Partial<BuildSnapshotInput> = {}): BuildSnapshotInput 
   }
 }
 
-test('keeps the account card and every log amount in yuan', () => {
+test('keeps the account card and every usage amount in yuan', () => {
   const snapshot = buildSnapshot(input())
   assert.equal(snapshot.account.spend, 105.35)
   assert.equal(snapshot.account.budget, 1050)
   assert.equal(snapshot.account.usedPercent, 10)
   assert.equal(snapshot.account.resetDate, '2027-01-01')
-  assert.ok(Math.abs(snapshot.month.spend - CNY) < 1e-9)
-  assert.equal(snapshot.month.requests, 8357)
-  assert.equal(snapshot.today.tokens, 214_000_000)
-  assert.equal(snapshot.today.spend, 21.6)
+  // Today and month totals are summed from the raw usage rows, not a separate stats call.
+  assert.ok(Math.abs(snapshot.month.spend - 60.6015) < 1e-9)
+  assert.equal(snapshot.month.requests, 125)
+  assert.equal(snapshot.month.tokens, 550_000_000)
+  assert.equal(snapshot.month.startDate, '2026-12-01')
+  assert.equal(snapshot.month.endDate, '2026-12-09')
+  assert.ok(Math.abs(snapshot.today.spend - 60.6015) < 1e-9)
+  assert.equal(snapshot.today.tokens, 550_000_000)
   // Model spend is the month's cost rows as the site reports them, in yuan. The share is
   // against the rows that carry a model, so the models of a window add up to 100%.
   const monthModels = snapshot.models.month
@@ -174,7 +172,6 @@ test('models cap at five plus an aggregated 其他 row', () => {
   }))
   const snapshot = buildSnapshot(
     input({
-      monthStats: { total_spend: 196, total_requests: 1, total_tokens: 1 },
       monthUsage: { rows },
       leaderboard: { leaderboard: [] }
     })
@@ -197,7 +194,6 @@ test('callers are aggregated and capped at five plus 其他', () => {
   }))
   const snapshot = buildSnapshot(
     input({
-      monthStats: { total_spend: 196, total_tokens: 28_000, total_requests: 1 },
       monthUsage: { rows },
       leaderboard: { leaderboard: [] },
       weekLeaderboard: { leaderboard: [] },
@@ -225,6 +221,91 @@ test('callers are aggregated and capped at five plus 其他', () => {
   assert.deepEqual(
     quiet.clients.month.map((client) => client.name),
     ['real']
+  )
+})
+
+test('today and month totals include tiny-spend and unnamed rows excluded from breakdowns', () => {
+  const snapshot = buildSnapshot(
+    input({
+      monthUsage: {
+        rows: [
+          { date: '2026-12-09', model: 'deepseek-flash', client: 'OMP', cost: 1.5, tokens: 1000, calls: 2 },
+          { date: '2026-12-09', model: 'rounding', client: 'Pi', cost: 0.002, tokens: 10, calls: 1 },
+          { date: '2026-12-09', client: 'OMP', cost: 2, tokens: 200, calls: 3 },
+          { date: '2026-12-09', model: 'qwen-max', cost: 3, tokens: 300, calls: 4 },
+          { date: '2026-12-09', cost: 4, tokens: 400, calls: 5 }
+        ]
+      }
+    })
+  )
+  assert.ok(Math.abs(snapshot.today.spend - 10.502) < 1e-9)
+  assert.equal(snapshot.today.tokens, 1910)
+  assert.ok(Math.abs(snapshot.month.spend - 10.502) < 1e-9)
+  assert.equal(snapshot.month.tokens, 1910)
+  assert.equal(snapshot.month.requests, 15)
+  // The tiny-spend and unnamed rows are still missing from the breakdown lists.
+  assert.deepEqual(
+    snapshot.models.today.map((model) => model.name),
+    ['qwen-max', 'deepseek-flash']
+  )
+  assert.deepEqual(
+    snapshot.clients.today.map((client) => client.name),
+    ['OMP']
+  )
+})
+
+test('yesterday counts toward the month but not today', () => {
+  const snapshot = buildSnapshot(
+    input({
+      monthUsage: {
+        rows: [
+          { date: '2026-12-08', model: 'qwen-max', client: 'OMP', cost: 7, tokens: 700, calls: 7 },
+          { date: '2026-12-09', model: 'deepseek-flash', client: 'Pi', cost: 2, tokens: 200, calls: 2 }
+        ]
+      }
+    })
+  )
+  assert.equal(snapshot.today.spend, 2)
+  assert.equal(snapshot.today.tokens, 200)
+  assert.equal(snapshot.month.spend, 9)
+  assert.equal(snapshot.month.tokens, 900)
+  assert.equal(snapshot.month.requests, 9)
+  assert.deepEqual(
+    snapshot.models.today.map((model) => model.name),
+    ['deepseek-flash']
+  )
+  assert.deepEqual(
+    snapshot.models.month.map((model) => model.name),
+    ['qwen-max', 'deepseek-flash']
+  )
+})
+
+test('month totals exclude prior-month rows returned for a week spanning two months', () => {
+  const snapshot = buildSnapshot(
+    input({
+      now: Date.parse('2027-01-01T04:00:00Z'),
+      monthUsage: {
+        rows: [
+          { date: '2026-12-28', model: 'old-model', client: 'OMP', cost: 99, tokens: 9900, calls: 10 },
+          { date: '2026-12-31', model: 'yesterday-model', client: 'OMP', cost: 7, tokens: 700, calls: 3 },
+          { date: '2027-01-01', model: 'deepseek-flash', client: 'Pi', cost: 2, tokens: 200, calls: 4 }
+        ]
+      }
+    })
+  )
+  assert.equal(snapshot.month.startDate, '2027-01-01')
+  assert.equal(snapshot.today.spend, 2)
+  assert.equal(snapshot.month.spend, 2)
+  assert.equal(snapshot.month.tokens, 200)
+  assert.equal(snapshot.month.requests, 4)
+  // The week window still includes the prior-month rows the report start asked for.
+  assert.equal(
+    snapshot.models.week.reduce((sum, model) => sum + model.spend, 0),
+    108
+  )
+  assert.deepEqual(
+    snapshot.models.month.map((model) => model.name),
+    ['deepseek-flash']
   )
 })
 
