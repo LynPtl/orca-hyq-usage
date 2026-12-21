@@ -1,7 +1,7 @@
 // Runs src/worker.ts's activate(orca) over a mock host, with `fetch` stubbed: no network.
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
-import { dateWindow, type UsageSnapshot } from './model'
+import { dateWindow, reportStart, type UsageSnapshot } from './model'
 import { sampleSnapshot } from './sample'
 
 const ORIGIN = 'https://ohmyai.hyqubit.com'
@@ -45,7 +45,7 @@ function headerOf(call: FetchCall | undefined, name: string): string | null {
   return typeof value === 'string' ? value : null
 }
 
-/** Answers the five data endpoints; the caller handles the login. */
+/** Answers the data endpoints; the caller handles the login. */
 function dataAnswer(url: string): Response {
   const window = dateWindow(Date.now())
   if (url === `${ORIGIN}/api/account`) {
@@ -53,15 +53,6 @@ function dataAnswer(url: string): Response {
       budget_rmb: 1050,
       spend_rmb: 105.35,
       reset_at: '2027-01-01T00:00:00Z'
-    })
-  }
-  if (url.includes('/api/logs/stats')) {
-    return jsonResponse({
-      total_requests: 8357,
-      total_tokens: 1_238_345_598,
-      total_spend: 108.3525,
-      start_date: window.monthStart,
-      end_date: window.today
     })
   }
   if (url.includes('/api/analytics/console/usage')) {
@@ -137,8 +128,12 @@ test('usage.get answers the whole snapshot after one login, keyed by the api_key
     assert.equal(snapshot.account.spend, 105.35)
     assert.equal(snapshot.account.budget, 1050)
     assert.equal(snapshot.account.usedPercent, 10)
-    assert.equal(snapshot.month.requests, 8357)
-    assert.equal(snapshot.today.spend, 108.3525)
+    // Today and month totals come from the usage rows: calls 1 + 2, tokens 314M, cost 20.
+    assert.equal(snapshot.month.requests, 3)
+    assert.equal(snapshot.month.tokens, 314_000_000)
+    assert.ok(Math.abs(snapshot.month.spend - 20) < 1e-9)
+    assert.equal(snapshot.today.tokens, 314_000_000)
+    assert.ok(Math.abs(snapshot.today.spend - 20) < 1e-9)
     assert.equal(snapshot.models.month[0].name, 'deepseek-flash')
     // Both rows already carry the caller and a date, so one request feeds every window.
     assert.equal(snapshot.clients.month.length, 2)
@@ -157,20 +152,20 @@ test('usage.get answers the whole snapshot after one login, keyed by the api_key
     assert.equal(snapshot.rank.week.tokenRank, 2)
     assert.equal(snapshot.rank.week.spendRank, 1)
 
-    assert.equal(fake.calls.length, 8)
+    // Login + account + usage + three leaderboard windows; no removed /logs/stats call.
+    assert.equal(fake.calls.length, 6)
+    assert.ok(fake.calls.every((call) => !call.url.includes('/api/logs/stats')))
     const window = dateWindow(Date.now())
-    const monthCall = fake.calls.find(
-      (call) =>
-        call.url.includes('/api/logs/stats') &&
-        call.url.includes(`start_date=${window.monthStart}`)
-    )
-    assert.ok(monthCall)
     const usageCall = fake.calls.find((call) =>
       call.url.includes('/api/analytics/console/usage')
     )
     assert.ok(usageCall)
     assert.ok(usageCall.url.includes('start_at='))
     assert.ok(usageCall.url.includes('end_at='))
+    const reportStartIso = new Date(
+      `${reportStart(window)}T00:00:00+08:00`
+    ).toISOString()
+    assert.ok(usageCall.url.includes(`start_at=${encodeURIComponent(reportStartIso)}`))
     assert.equal(
       headerOf(
         fake.calls.find((call) => call.url.endsWith('/api/account')),
@@ -178,7 +173,6 @@ test('usage.get answers the whole snapshot after one login, keyed by the api_key
       ),
       'Bearer sk-test'
     )
-    assert.ok(monthCall.url.endsWith(`end_date=${window.today}`))
     assert.ok(
       fake.calls.some(
         (call) =>
@@ -200,6 +194,66 @@ test('usage.get answers the whole snapshot after one login, keyed by the api_key
     assert.equal(cached.includes(PASSWORD), false)
     assert.deepEqual(worker.logs, [])
   } finally {
+    fake.restore()
+    await worker.deactivate()
+  }
+})
+
+test('week-spanning report start keeps prior-month rows out of month totals', async () => {
+  const fixedNow = Date.parse('2027-01-01T04:00:00Z') // Friday; week starts 2026-12-28.
+  const realNow = Date.now
+  Date.now = () => fixedNow
+  const host = mockHost({ secrets: { username: 'fengkewei', password: PASSWORD } })
+  const worker = await mountWorker(main, { host })
+  const fake = stubFetch((url, init) => {
+    if (url === `${ORIGIN}/api/auth/login`) {
+      return jsonResponse({ api_key: 'sk-test', authenticated: true, username: 'fengkewei' })
+    }
+    if (url.includes('/api/analytics/console/usage')) {
+      return jsonResponse({
+        bucket: 'day',
+        rows: [
+          { date: '2026-12-28', model: 'old-model', client: 'OMP', calls: 10, tokens: 9900, cost: 99, failed: 0 },
+          { date: '2026-12-31', model: 'yesterday-model', client: 'OMP', calls: 3, tokens: 700, cost: 7, failed: 0 },
+          { date: '2027-01-01', model: 'qwen-max', client: 'Pi', calls: 4, tokens: 200, cost: 2, failed: 0 },
+          { date: '2027-01-01', model: 'tiny-model', client: 'OMP', calls: 1, tokens: 10, cost: 0.002, failed: 0 },
+          { date: '2027-01-01', client: 'OMP', calls: 1, tokens: 100, cost: 1, failed: 0 }
+        ]
+      })
+    }
+    return dataAnswer(url)
+  })
+  try {
+    const result = await worker.request('usage.get')
+    assert.ok(result.kind === 'ok')
+    const snapshot = result.snapshot
+    assert.equal(snapshot.month.startDate, '2027-01-01')
+    assert.equal(snapshot.month.endDate, '2027-01-01')
+    // Tiny-spend and missing-model rows still count toward today and month totals.
+    assert.ok(Math.abs(snapshot.today.spend - 3.002) < 1e-9)
+    assert.equal(snapshot.today.tokens, 310)
+    assert.ok(Math.abs(snapshot.month.spend - 3.002) < 1e-9)
+    assert.equal(snapshot.month.tokens, 310)
+    assert.equal(snapshot.month.requests, 6)
+    // Prior-month rows feed the week breakdown but not the month totals or month breakdown.
+    assert.deepEqual(
+      snapshot.models.month.map((model) => model.name),
+      ['qwen-max']
+    )
+    assert.deepEqual(
+      snapshot.models.week.map((model) => model.name),
+      ['old-model', 'yesterday-model', 'qwen-max']
+    )
+
+    const usageCall = fake.calls.find((call) =>
+      call.url.includes('/api/analytics/console/usage')
+    )
+    assert.ok(usageCall)
+    const weekStartIso = new Date('2026-12-28T00:00:00+08:00').toISOString()
+    assert.ok(usageCall.url.includes(`start_at=${encodeURIComponent(weekStartIso)}`))
+    assert.ok(fake.calls.every((call) => !call.url.includes('/api/logs/stats')))
+  } finally {
+    Date.now = realNow
     fake.restore()
     await worker.deactivate()
   }
