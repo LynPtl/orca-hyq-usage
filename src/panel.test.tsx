@@ -174,6 +174,26 @@ test('shows the failure with its status and keeps the cached snapshot', async ()
   }
 })
 
+test('打开网站 opens the HYQ dashboard in the browser', async () => {
+  const snapshot = sampleSnapshot()
+  const host = mockHost({
+    requests: {
+      'usage.get': () => ({ kind: 'ok', snapshot })
+    }
+  })
+  const view = await mount(panel, { host })
+  try {
+    await view.press({ text: '打开网站' })
+    assert.deepEqual(host.callsOf('shell.openExternal'), [
+      { url: 'https://ohmyai.hyqubit.com/dashboard' }
+    ])
+    assert.deepEqual(view.refusals, [])
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
 function delay(ms: number): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>()
   setTimeout(resolve, ms)

@@ -156,6 +156,10 @@ function manualRefresh(): void {
   void refresh()
 }
 
+function openSite(): void {
+  void shell.openExternal(SITE_URL)
+}
+
 async function switchAccount(): Promise<void> {
   try {
     const result = await plugin.request('usage.clearCredentials', undefined, {
@@ -409,7 +413,7 @@ function FailureNotice(props: {
             {`已安排自动重试（第 ${props.retrying}/${RETRY_DELAYS_MS.length} 次）`}
           </Text>
         ) : null}
-        <Link onPress={() => void shell.openExternal(SITE_URL)}>打开 HYQ AI</Link>
+        <Link onPress={openSite}>打开 HYQ AI</Link>
       </Stack>
     </Callout>
   )
@@ -443,9 +447,20 @@ function UsageView(props: {
               ) : null}
             </Row>
           </Stack>
-          <Badge tone={tone}>
-            {percentText ? `已用 ${percentText}` : '未设额度'}
-          </Badge>
+          <Stack gap="xs" align="end">
+            <Badge tone={tone}>
+              {percentText ? `已用 ${percentText}` : '未设额度'}
+            </Badge>
+            <Button
+              size="sm"
+              variant="outline"
+              icon="open-external"
+              tooltip="在浏览器中打开 HYQ AI 用量网站"
+              onPress={openSite}
+            >
+              打开网站
+            </Button>
+          </Stack>
         </Row>
         {percent !== null ? (
           <Progress label="额度使用" labelHidden value={clampPercent(percent)} />
