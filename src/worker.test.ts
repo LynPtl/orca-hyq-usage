@@ -45,6 +45,128 @@ function headerOf(call: FetchCall | undefined, name: string): string | null {
   return typeof value === 'string' ? value : null
 }
 
+const ID_ORIGIN = 'https://id.hyqubit.com'
+const SSO_URL = `${ORIGIN}/api/auth/sso/login`
+const AUTHORIZE_URL = `${ID_ORIGIN}/identity/application/o/authorize/`
+const FLOW_URL = `${ID_ORIGIN}/identity/if/flow/hyq-account-login/`
+const EXECUTOR_URL = `${ID_ORIGIN}/identity/api/v3/flows/executor/hyq-account-login/`
+const CALLBACK_URL = `${ORIGIN}/api/auth/sso/callback`
+
+function redirect(location: string, headers: Record<string, string> = {}): Response {
+  return new Response(null, { status: 302, headers: { location, ...headers } })
+}
+
+/** Answers the site's SSO flow and data endpoints, without network. */
+function createFakeSite(options: {
+  password?: string
+  username?: string
+  nextKey?: () => string
+  mfa?: boolean
+  data?: (url: string, init: RequestInit | undefined) => Response | null
+} = {}): (url: string, init: RequestInit | undefined) => Response {
+  const password = options.password ?? PASSWORD
+  const username = options.username ?? 'fengkewei'
+  let logins = 0
+  let stage: 'idle' | 'password-ok' | 'authed' = 'idle'
+  let executorGets = 0
+  let redirectsLeft = 0
+  let currentKey = ''
+
+  return (url, init) => {
+    const method = init?.method ?? 'GET'
+    if (url === SSO_URL) {
+      logins += 1
+      stage = 'idle'
+      executorGets = 0
+      redirectsLeft = 0
+      currentKey = options.nextKey ? options.nextKey() : `sk-${logins}`
+      return redirect(`${AUTHORIZE_URL}?client_id=hyq-ohmyai&state=test-state`, {
+        'set-cookie': 'session=sso-state; Path=/; HttpOnly; Secure; SameSite=Lax'
+      })
+    }
+    if (url.startsWith(AUTHORIZE_URL)) {
+      if (stage === 'password-ok') {
+        return redirect(`${CALLBACK_URL}?code=test-code&state=test-state`)
+      }
+      return redirect(`${FLOW_URL}?response_type=code&client_id=hyq-ohmyai&state=test-state`, {
+        'set-cookie': 'authentik_session=flow-session; Path=/identity/; HttpOnly; Secure; SameSite=None'
+      })
+    }
+    if (url.startsWith(FLOW_URL)) {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' }
+      })
+    }
+    if (url.startsWith(EXECUTOR_URL)) {
+      if (method === 'POST') {
+        const body: unknown = JSON.parse(String(init?.body))
+        if (
+          body === null ||
+          typeof body !== 'object' ||
+          !('component' in body) ||
+          body.component !== 'ak-stage-identification' ||
+          !('uid_field' in body) ||
+          body.uid_field !== username ||
+          !('password' in body) ||
+          body.password !== password
+        ) {
+          return jsonResponse({
+            component: 'ak-stage-identification',
+            response_errors: { non_field_errors: [{ string: 'Failed to authenticate.' }] }
+          })
+        }
+        if (options.mfa) {
+          return jsonResponse({
+            component: 'ak-stage-authenticator-validate',
+            device_challenges: []
+          })
+        }
+        stage = 'password-ok'
+        redirectsLeft = 2
+        return redirect(url)
+      }
+      executorGets += 1
+      if (stage === 'password-ok') {
+        if (redirectsLeft > 0) {
+          redirectsLeft -= 1
+          return redirect(url)
+        }
+        return jsonResponse({ component: 'xak-flow-redirect', to: AUTHORIZE_URL })
+      }
+      return jsonResponse({
+        component: 'ak-stage-identification',
+        password_fields: true,
+        attempts: executorGets
+      })
+    }
+    if (url.startsWith(CALLBACK_URL)) {
+      if (headerOf({ url, init }, 'Cookie')?.includes('session=sso-state')) {
+        stage = 'authed'
+        return redirect(`${ORIGIN}/`, {
+          'set-cookie': 'session=logged-in; Path=/; HttpOnly; Secure; SameSite=Lax'
+        })
+      }
+      return jsonResponse({ error: 'bad state' }, 400)
+    }
+    if (url === `${ORIGIN}/`) {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' }
+      })
+    }
+    if (url === `${ORIGIN}/api/auth/me`) {
+      if (stage === 'authed' && headerOf({ url, init }, 'Cookie')?.includes('session=logged-in')) {
+        return jsonResponse({ authenticated: true, username, api_key: currentKey })
+      }
+      return jsonResponse({ authenticated: false, error: 'Not logged in' }, 401)
+    }
+    const custom = options.data?.(url, init)
+    if (custom) return custom
+    return dataAnswer(url)
+  }
+}
+
 /** Answers the data endpoints; the caller handles the login. */
 function dataAnswer(url: string): Response {
   const window = dateWindow(Date.now())
@@ -110,17 +232,11 @@ function dataAnswer(url: string): Response {
   return jsonResponse({ error: 'unexpected url' }, 404)
 }
 
-test('usage.get answers the whole snapshot after one login, keyed by the api_key', async () => {
+test('usage.get answers the whole snapshot after one SSO login, keyed by the api_key', async () => {
   const host = mockHost({ secrets: { username: 'fengkewei', password: PASSWORD } })
   const worker = await mountWorker(main, { host })
-  const fake = stubFetch((url, init) => {
-    if (url === `${ORIGIN}/api/auth/login`) {
-      const body = JSON.parse(String(init?.body)) as { username: string; password: string }
-      if (body.password !== PASSWORD) return jsonResponse({ error: 'bad' }, 401)
-      return jsonResponse({ api_key: 'sk-test', authenticated: true, username: 'fengkewei' })
-    }
-    return dataAnswer(url)
-  })
+  const site = createFakeSite({ nextKey: () => 'sk-test' })
+  const fake = stubFetch((url, init) => site(url, init))
   try {
     const result = await worker.request('usage.get')
     assert.ok(result.kind === 'ok')
@@ -152,9 +268,26 @@ test('usage.get answers the whole snapshot after one login, keyed by the api_key
     assert.equal(snapshot.rank.week.tokenRank, 2)
     assert.equal(snapshot.rank.week.spendRank, 1)
 
-    // Login + account + usage + three leaderboard windows; no removed /logs/stats call.
-    assert.equal(fake.calls.length, 6)
+    // SSO flow, then account + usage + three leaderboard windows; no removed /logs/stats call.
+    const dataCalls = fake.calls.filter(
+      (call) =>
+        call.url.startsWith(`${ORIGIN}/api/`) && !call.url.startsWith(`${ORIGIN}/api/auth/`)
+    )
+    assert.equal(dataCalls.length, 5)
     assert.ok(fake.calls.every((call) => !call.url.includes('/api/logs/stats')))
+    assert.ok(fake.calls.every((call) => call.url !== `${ORIGIN}/api/auth/login`))
+    // The password only travels in the executor POST body, never in a URL.
+    const posts = fake.calls.filter((call) => call.init?.method === 'POST')
+    assert.equal(posts.length, 1)
+    assert.ok(posts[0].url.startsWith(EXECUTOR_URL))
+    const postBody: unknown = JSON.parse(String(posts[0].init?.body))
+    assert.ok(postBody !== null && typeof postBody === 'object' && 'password' in postBody)
+    assert.equal(postBody.password, PASSWORD)
+    assert.ok(fake.calls.every((call) => !call.url.includes(PASSWORD)))
+    assert.ok(fake.calls.every((call) => !call.url.includes('fengkewei')))
+    // Cookies stay per host and the login session replaces the SSO state cookie.
+    assert.match(headerOf(fake.calls.find((call) => call.url.startsWith(CALLBACK_URL)), 'Cookie') ?? '', /session=sso-state/)
+    assert.match(headerOf(fake.calls.find((call) => call.url === `${ORIGIN}/api/auth/me`), 'Cookie') ?? '', /session=logged-in/)
     const window = dateWindow(Date.now())
     const usageCall = fake.calls.find((call) =>
       call.url.includes('/api/analytics/console/usage')
@@ -205,24 +338,23 @@ test('week-spanning report start keeps prior-month rows out of month totals', as
   Date.now = () => fixedNow
   const host = mockHost({ secrets: { username: 'fengkewei', password: PASSWORD } })
   const worker = await mountWorker(main, { host })
-  const fake = stubFetch((url, init) => {
-    if (url === `${ORIGIN}/api/auth/login`) {
-      return jsonResponse({ api_key: 'sk-test', authenticated: true, username: 'fengkewei' })
-    }
-    if (url.includes('/api/analytics/console/usage')) {
-      return jsonResponse({
-        bucket: 'day',
-        rows: [
-          { date: '2026-12-28', model: 'old-model', client: 'OMP', calls: 10, tokens: 9900, cost: 99, failed: 0 },
-          { date: '2026-12-31', model: 'yesterday-model', client: 'OMP', calls: 3, tokens: 700, cost: 7, failed: 0 },
-          { date: '2027-01-01', model: 'qwen-max', client: 'Pi', calls: 4, tokens: 200, cost: 2, failed: 0 },
-          { date: '2027-01-01', model: 'tiny-model', client: 'OMP', calls: 1, tokens: 10, cost: 0.002, failed: 0 },
-          { date: '2027-01-01', client: 'OMP', calls: 1, tokens: 100, cost: 1, failed: 0 }
-        ]
-      })
-    }
-    return dataAnswer(url)
+  const site = createFakeSite({
+    nextKey: () => 'sk-test',
+    data: (url) =>
+      url.includes('/api/analytics/console/usage')
+        ? jsonResponse({
+            bucket: 'day',
+            rows: [
+              { date: '2026-12-28', model: 'old-model', client: 'OMP', calls: 10, tokens: 9900, cost: 99, failed: 0 },
+              { date: '2026-12-31', model: 'yesterday-model', client: 'OMP', calls: 3, tokens: 700, cost: 7, failed: 0 },
+              { date: '2027-01-01', model: 'qwen-max', client: 'Pi', calls: 4, tokens: 200, cost: 2, failed: 0 },
+              { date: '2027-01-01', model: 'tiny-model', client: 'OMP', calls: 1, tokens: 10, cost: 0.002, failed: 0 },
+              { date: '2027-01-01', client: 'OMP', calls: 1, tokens: 100, cost: 1, failed: 0 }
+            ]
+          })
+        : null
   })
+  const fake = stubFetch((url, init) => site(url, init))
   try {
     const result = await worker.request('usage.get')
     assert.ok(result.kind === 'ok')
@@ -273,21 +405,53 @@ test('without stored credentials the worker asks for them and calls nothing', as
   }
 })
 
-test('a rejected stored password returns needs_credentials with the site message', async () => {
+test('a rejected stored password returns needs_credentials', async () => {
   const host = mockHost({ secrets: { username: 'fengkewei', password: 'wrong' } })
   const worker = await mountWorker(main, { host })
-  const fake = stubFetch((url) => {
-    if (url === `${ORIGIN}/api/auth/login`) {
-      return jsonResponse({ error: '账号或密码错误', success: false }, 401)
-    }
-    return dataAnswer(url)
-  })
+  const site = createFakeSite()
+  const fake = stubFetch((url, init) => site(url, init))
   try {
     const result = await worker.request('usage.get')
     assert.ok(result.kind === 'needs_credentials')
     assert.equal(result.message, '账号或密码错误')
-    assert.equal(fake.calls.length, 1)
+    assert.equal(fake.calls.filter((call) => call.url.startsWith(EXECUTOR_URL)).length, 2)
+    assert.ok(fake.calls.every((call) => !call.url.startsWith(`${ORIGIN}/api/account`)))
     assert.deepEqual(host.data().secrets, { username: 'fengkewei', password: 'wrong' })
+  } finally {
+    fake.restore()
+    await worker.deactivate()
+  }
+})
+
+test('an MFA account returns needs_credentials without touching data endpoints', async () => {
+  const host = mockHost({ secrets: { username: 'fengkewei', password: PASSWORD } })
+  const worker = await mountWorker(main, { host })
+  const site = createFakeSite({ mfa: true })
+  const fake = stubFetch((url, init) => site(url, init))
+  try {
+    const result = await worker.request('usage.get')
+    assert.ok(result.kind === 'needs_credentials')
+    assert.match(result.message ?? '', /二次验证/)
+    assert.equal(fake.calls.filter((call) => call.init?.method === 'POST').length, 1)
+    assert.ok(fake.calls.every((call) => !call.url.startsWith(`${ORIGIN}/api/account`)))
+  } finally {
+    fake.restore()
+    await worker.deactivate()
+  }
+})
+
+test('login refuses to follow a redirect to another host', async () => {
+  const host = mockHost({ secrets: { username: 'fengkewei', password: PASSWORD } })
+  const worker = await mountWorker(main, { host })
+  const fake = stubFetch((url) => {
+    if (url === SSO_URL) return redirect('https://evil.example/login')
+    return jsonResponse({ error: 'should not be called' }, 500)
+  })
+  try {
+    const result = await worker.request('usage.get')
+    assert.ok(result.kind === 'error')
+    assert.match(result.message, /登录/)
+    assert.equal(fake.calls.length, 1)
   } finally {
     fake.restore()
     await worker.deactivate()
@@ -299,26 +463,28 @@ test('a 401 from a data endpoint logs in again once and retries', async () => {
   const worker = await mountWorker(main, { host })
   const issued: string[] = []
   const accountKeys: (string | null)[] = []
-  const fake = stubFetch((url, init) => {
-    if (url === `${ORIGIN}/api/auth/login`) {
+  const site = createFakeSite({
+    nextKey: () => {
       const key = `sk-${issued.length + 1}`
       issued.push(key)
-      return jsonResponse({ api_key: key, authenticated: true })
+      return key
+    },
+    data: (url, init) => {
+      const key = headerOf({ url, init }, 'Authorization')
+      if (url.endsWith('/api/account')) {
+        accountKeys.push(key)
+        if (key === 'Bearer sk-1') return jsonResponse({ error: 'expired' }, 401)
+      }
+      return null
     }
-    const key = headerOf({ url, init }, 'Authorization')
-    if (url.endsWith('/api/account')) {
-      accountKeys.push(key)
-      if (key === 'Bearer sk-1') return jsonResponse({ error: 'expired' }, 401)
-      return dataAnswer(url)
-    }
-    return dataAnswer(url)
   })
+  const fake = stubFetch((url, init) => site(url, init))
   try {
     const result = await worker.request('usage.get')
     assert.ok(result.kind === 'ok')
     assert.deepEqual(accountKeys, ['Bearer sk-1', 'Bearer sk-2'])
     assert.equal(issued.length, 2)
-    assert.equal(fake.calls.filter((call) => call.url === `${ORIGIN}/api/auth/login`).length, 2)
+    assert.equal(fake.calls.filter((call) => call.url === SSO_URL).length, 2)
   } finally {
     fake.restore()
     await worker.deactivate()
@@ -328,14 +494,8 @@ test('a 401 from a data endpoint logs in again once and retries', async () => {
 test('saveCredentials stores only accepted credentials, then answers the snapshot', async () => {
   const host = mockHost({})
   const worker = await mountWorker(main, { host })
-  const fake = stubFetch((url, init) => {
-    if (url === `${ORIGIN}/api/auth/login`) {
-      const body = JSON.parse(String(init?.body)) as { username: string; password: string }
-      if (body.password !== PASSWORD) return jsonResponse({ error: '账号或密码错误' }, 401)
-      return jsonResponse({ api_key: 'sk-saved', authenticated: true })
-    }
-    return dataAnswer(url)
-  })
+  const site = createFakeSite({ nextKey: () => 'sk-saved' })
+  const fake = stubFetch((url, init) => site(url, init))
   try {
     const rejected = await worker.request('usage.saveCredentials', {
       username: 'fengkewei',
@@ -352,12 +512,14 @@ test('saveCredentials stores only accepted credentials, then answers the snapsho
     assert.ok(saved.kind === 'ok')
     assert.deepEqual(host.data().secrets, { username: 'fengkewei', password: PASSWORD })
 
+    const callsBeforeBlank = fake.calls.length
     const blank = await worker.request('usage.saveCredentials', {
       username: ' ',
       password: ''
     })
     assert.ok(blank.kind === 'needs_credentials')
     assert.equal(blank.message, '请输入用户名和密码')
+    assert.equal(fake.calls.length, callsBeforeBlank)
   } finally {
     fake.restore()
     await worker.deactivate()
@@ -388,12 +550,11 @@ test('a failed refresh answers the cached snapshot as stale', async () => {
     storage: { lastSnapshot: { version: 7, snapshot } }
   })
   const worker = await mountWorker(main, { host })
-  const fake = stubFetch((url) => {
-    if (url === `${ORIGIN}/api/auth/login`) {
-      return jsonResponse({ api_key: 'sk-test', authenticated: true })
-    }
-    return jsonResponse({ error: '服务暂不可用' }, 503)
+  const site = createFakeSite({
+    nextKey: () => 'sk-test',
+    data: () => jsonResponse({ error: '服务暂不可用' }, 503)
   })
+  const fake = stubFetch((url, init) => site(url, init))
   try {
     const result = await worker.request('usage.get')
     assert.ok(result.kind === 'error')
@@ -413,12 +574,11 @@ test('ignores a cache written before the yuan switch', async () => {
     storage: { lastSnapshot: { version: 2, snapshot: oldSnapshot } }
   })
   const worker = await mountWorker(main, { host })
-  const fake = stubFetch((url) => {
-    if (url === `${ORIGIN}/api/auth/login`) {
-      return jsonResponse({ api_key: 'sk-test', authenticated: true })
-    }
-    return jsonResponse({ error: '服务暂不可用' }, 503)
+  const site = createFakeSite({
+    nextKey: () => 'sk-test',
+    data: () => jsonResponse({ error: '服务暂不可用' }, 503)
   })
+  const fake = stubFetch((url, init) => site(url, init))
   try {
     const result = await worker.request('usage.get')
     assert.ok(result.kind === 'error')

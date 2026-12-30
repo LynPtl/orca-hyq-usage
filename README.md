@@ -14,9 +14,9 @@
 
 ## 凭据
 
-站点现在默认跳转 HYQ 统一登录（`/api/auth/sso/login`）；应急账号登录仍走 `/api/auth/login`（用户名/邮箱 + 密码），插件保存的凭据仍可用。只有 SSO、没有密码的账号无法在面板登录。
+站点已关闭直接密码接口 `/api/auth/login`（返回 410 `direct_password_login_disabled`），登录统一走 HYQ 统一登录（`/api/auth/sso/login` 跳转到 `id.hyqubit.com` 的 `hyq-account-login` 流程）。插件保存的用户名/密码仍可用：worker 用同一套账号密码流程登录，拿到站点 session cookie 后调用 `/api/auth/me` 取得 `api_key` 与用户名。启用了二次验证（MFA）或只支持飞书登录的账号无法在面板自动登录。
 
-首次打开、或凭据被清除时显示用户名/密码表单。提交走 worker 的 `usage.saveCredentials`：先向站点登录验证，成功后才写入 `orca.secrets`（OS keyring 加密），失败则不改动已存凭据。登录得到的 `api_key` 只在 worker 进程内存里；任意接口 401 时用已存凭据重新登录一次。凭据与 `api_key` 不写文件、不写日志、不返回给面板。
+首次打开、或凭据被清除时显示用户名/密码表单。提交走 worker 的 `usage.saveCredentials`：先通过 HYQ 统一登录验证，成功后才写入 `orca.secrets`（OS keyring 加密），失败则不改动已存凭据。登录得到的 `api_key` 只在 worker 进程内存里；任意接口 401 时用已存凭据重新登录一次。凭据、cookie 与 `api_key` 不写文件、不写日志、不返回给面板。
 
 清除已存凭据（下次打开回到表单）：
 
@@ -60,6 +60,7 @@ orca plugin shot local.hyq-usage --panel orca-hyq-usage --width 320
 - 今日/本月合计与两个明细列表共用同一份 `/api/analytics/console/usage` 行；合计包含全部原始行，明细会过滤零额行，因此明细金额之和可能略低于顶部合计。
 - `budget_rmb` 为 `null` 或 `0` 时不计算百分比，显示「月度额度未设置」。
 - 按模型只展示金额与占比，按调用端展示金额与 Token 占比；行的 `calls` 只计入顶部「本月调用」，不细分到模型或调用端。
+- 启用了二次验证（MFA）或只支持飞书登录的账号无法在面板自动登录，会停留在凭据表单并显示原因。
 - 榜单只返回有限条数（实测今日 50 条、本月 107 条），自己不在其中时名次显示 `— / 返回条数`：既可能是零用量，也可能是排在返回条数之后，面板无法区分。
 - 3 次自动重试都失败后回到 5 分钟周期；再点「刷新」会重新获得 3 次重试。
 - 周一当天打开面板时，本周榜与今日榜的时间窗口相同，两块数字会一样；随周内用量累积才拉开差异。
