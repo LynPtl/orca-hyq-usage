@@ -1,6 +1,7 @@
 // The plugin's worker: every HTTP call to HYQ AI happens here (panels have no network).
-// The api_key lives in this process's memory only; username/password live in orca.secrets
-// (secrets:own) and are never logged or returned to the panel.
+// username, password and the site's api_key live in orca.secrets (secrets:own) and are
+// never logged or returned to the panel. The API key is tried first; the stored password
+// is the fallback when the key is missing or rejected.
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   buildSnapshot,
@@ -367,27 +368,36 @@ async function login(username: string, password: string): Promise<LoginAnswer> {
 type Session = {
   apiKey: string | null
   username: string | null
-  pendingLogin: Promise<string> | null
+  pendingLogin: Promise<LoginAnswer> | null
 }
 
-async function storedCredentials(
-  orca: OrcaWorkerApi
-): Promise<{ username: string; password: string } | null> {
-  const username = await orca.secrets.get('username')
-  const password = await orca.secrets.get('password')
-  return username && password ? { username, password } : null
+async function readSecret(orca: OrcaWorkerApi, key: string): Promise<string | null> {
+  const value = await orca.secrets.get(key)
+  return typeof value === 'string' && value.length > 0 ? value : null
 }
 
-/** Logs in with the stored secrets, sharing one attempt between concurrent calls. */
-function refreshLogin(orca: OrcaWorkerApi, session: Session): Promise<string> {
+/** Logs in with the stored username/password, sharing one attempt between concurrent calls. */
+function refreshLogin(
+  orca: OrcaWorkerApi,
+  session: Session,
+  invalidKeyMessage: string | null = null
+): Promise<LoginAnswer> {
   if (session.pendingLogin) return session.pendingLogin
   const attempt = (async () => {
-    const credentials = await storedCredentials(orca)
-    if (!credentials) throw new MissingCredentialsError('未保存账号和密码')
-    const answer = await login(credentials.username, credentials.password)
+    const username = await readSecret(orca, 'username')
+    const password = await readSecret(orca, 'password')
+    if (!username || !password) {
+      if (invalidKeyMessage) throw new AuthError(invalidKeyMessage)
+      throw new MissingCredentialsError('未保存账号和密码')
+    }
+    const answer = await login(username, password)
     session.apiKey = answer.key
     session.username = answer.username
-    return answer.key
+    await orca.secrets.set('apiKey', answer.key)
+    if (answer.username !== username) {
+      await orca.secrets.set('username', answer.username)
+    }
+    return answer
   })()
   session.pendingLogin = attempt
   const clear = (): void => {
@@ -397,15 +407,40 @@ function refreshLogin(orca: OrcaWorkerApi, session: Session): Promise<string> {
   return attempt
 }
 
+/** Uses a saved API key when present; otherwise falls back to the saved password. */
+async function ensureApiKey(orca: OrcaWorkerApi, session: Session): Promise<string> {
+  if (!session.username) session.username = await readSecret(orca, 'username')
+  if (!session.apiKey) session.apiKey = await readSecret(orca, 'apiKey')
+  if (session.apiKey) return session.apiKey
+  return (await refreshLogin(orca, session)).key
+}
+
+/** Drops a rejected key, then signs in again with the password (shared across 401s). */
+async function replaceRejectedKey(
+  orca: OrcaWorkerApi,
+  session: Session,
+  rejectedKey: string
+): Promise<string> {
+  if (session.apiKey === rejectedKey) session.apiKey = null
+  if ((await readSecret(orca, 'apiKey')) === rejectedKey) {
+    await orca.secrets.delete('apiKey')
+  }
+  if (session.apiKey) return session.apiKey
+  return (await refreshLogin(orca, session, 'API Key 无效或已过期，请重新填写')).key
+}
+
 async function authedGet(orca: OrcaWorkerApi, session: Session, path: string): Promise<unknown> {
-  let key = session.apiKey ?? (await refreshLogin(orca, session))
+  let key = session.apiKey ?? (await ensureApiKey(orca, session))
   let answer = await httpJson(path, { key })
   if (answer.status === 401) {
-    if (session.apiKey === key) session.apiKey = null
-    key = session.apiKey ?? (await refreshLogin(orca, session))
+    key = await replaceRejectedKey(orca, session, key)
     answer = await httpJson(path, { key })
   }
-  if (answer.status === 401) throw new AuthError('登录已失效，请重新填写账号和密码')
+  if (answer.status === 401) {
+    if (session.apiKey === key) session.apiKey = null
+    if ((await readSecret(orca, 'apiKey')) === key) await orca.secrets.delete('apiKey')
+    throw new AuthError('API Key 无效或已过期，请重新填写')
+  }
   if (!answer.ok) throw new ApiError(answer.status, failureMessage(answer))
   return answer.json
 }
@@ -418,6 +453,7 @@ function usageRange(startDate: string, now: number): string {
 }
 
 async function collectUsage(orca: OrcaWorkerApi, session: Session): Promise<UsageSnapshot> {
+  await ensureApiKey(orca, session)
   const now = Date.now()
   const window = dateWindow(now)
   const [account, monthUsage, todayBoard, weekBoard, monthBoard] = await Promise.all([
@@ -492,6 +528,52 @@ async function outcome(
   }
 }
 
+async function saveWithPassword(
+  orca: OrcaWorkerApi,
+  session: Session,
+  username: string,
+  password: string
+): Promise<UsageSnapshot> {
+  const answer = await login(username, password)
+  session.apiKey = answer.key
+  session.username = answer.username
+  session.pendingLogin = null
+  await orca.secrets.set('username', answer.username)
+  await orca.secrets.set('password', password)
+  await orca.secrets.set('apiKey', answer.key)
+  return collectUsage(orca, session)
+}
+
+async function saveWithApiKey(
+  orca: OrcaWorkerApi,
+  session: Session,
+  username: string,
+  password: string,
+  apiKey: string
+): Promise<UsageSnapshot> {
+  const previousName = await readSecret(orca, 'username')
+  session.apiKey = apiKey
+  session.username = username
+  session.pendingLogin = null
+  await orca.secrets.set('username', username)
+  await orca.secrets.set('apiKey', apiKey)
+  if (password) {
+    await orca.secrets.set('password', password)
+  } else if (previousName && previousName !== username) {
+    await orca.secrets.delete('password')
+  }
+  return collectUsage(orca, session)
+}
+
+/** Uses the stored password for the same username when the form left the password blank. */
+async function fallbackPasswordFor(
+  orca: OrcaWorkerApi,
+  username: string
+): Promise<string | null> {
+  if ((await readSecret(orca, 'username')) !== username) return null
+  return readSecret(orca, 'password')
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const session: Session = { apiKey: null, username: null, pendingLogin: null }
   orca.panels.handle('usage.get', () => outcome(orca, session, () => collectUsage(orca, session)))
@@ -502,24 +584,31 @@ export default function activate(orca: OrcaWorkerApi): void {
     session.pendingLogin = null
     await orca.secrets.delete('username')
     await orca.secrets.delete('password')
+    await orca.secrets.delete('apiKey')
     return { kind: 'needs_credentials' }
   })
 
-  orca.panels.handle('usage.saveCredentials', async ({ username, password }): Promise<UsageResult> => {
-    const name = typeof username === 'string' ? username.trim() : ''
-    const secret = typeof password === 'string' ? password : ''
-    if (!name || !secret) {
-      return { kind: 'needs_credentials', message: '请输入用户名和密码' }
+  orca.panels.handle(
+    'usage.saveCredentials',
+    async ({ username, password, apiKey }): Promise<UsageResult> => {
+      const name = typeof username === 'string' ? username.trim() : ''
+      const secret = typeof password === 'string' ? password : ''
+      const key = typeof apiKey === 'string' ? apiKey.trim() : ''
+      if (!name) return { kind: 'needs_credentials', message: '请输入用户名' }
+      if (!secret && !key) {
+        return { kind: 'needs_credentials', message: '请输入密码或 API Key' }
+      }
+      return outcome(orca, session, async () => {
+        if (key) {
+          const probe = await httpJson('/account', { key })
+          if (probe.ok) return saveWithApiKey(orca, session, name, secret, key)
+          if (probe.status !== 401) throw new ApiError(probe.status, failureMessage(probe))
+        }
+        // No key, or the key was rejected: sign in with the password and capture a fresh key.
+        const fallbackPassword = secret || (await fallbackPasswordFor(orca, name))
+        if (!fallbackPassword) throw new AuthError('API Key 无效，请输入密码')
+        return saveWithPassword(orca, session, name, fallbackPassword)
+      })
     }
-    return outcome(orca, session, async () => {
-      // Only persist credentials the site accepted.
-      const answer = await login(name, secret)
-      session.apiKey = answer.key
-      session.username = answer.username
-      session.pendingLogin = null
-      await orca.secrets.set('username', name)
-      await orca.secrets.set('password', secret)
-      return collectUsage(orca, session)
-    })
-  })
+  )
 }

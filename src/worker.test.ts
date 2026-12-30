@@ -326,6 +326,42 @@ test('usage.get answers the whole snapshot after one SSO login, keyed by the api
     assert.match(cached, /"version":7/)
     assert.equal(cached.includes(PASSWORD), false)
     assert.deepEqual(worker.logs, [])
+    // The api_key from /auth/me is persisted so later reads skip SSO.
+    assert.deepEqual(host.data().secrets, {
+      username: 'fengkewei',
+      password: PASSWORD,
+      apiKey: 'sk-test'
+    })
+    const callsBeforeSecond = fake.calls.length
+    const ssoBeforeSecond = fake.calls.filter((call) => call.url === SSO_URL).length
+    const second = await worker.request('usage.get')
+    assert.ok(second.kind === 'ok')
+    assert.equal(fake.calls.filter((call) => call.url === SSO_URL).length, ssoBeforeSecond)
+    const secondCalls = fake.calls.slice(callsBeforeSecond)
+    assert.equal(secondCalls.length, 5)
+    assert.ok(
+      secondCalls.every((call) => headerOf(call, 'Authorization') === 'Bearer sk-test')
+    )
+  } finally {
+    fake.restore()
+    await worker.deactivate()
+  }
+})
+
+test('usage.get uses a stored API key directly without logging in', async () => {
+  const host = mockHost({ secrets: { username: 'fengkewei', apiKey: 'sk-stored' } })
+  const worker = await mountWorker(main, { host })
+  const site = createFakeSite()
+  const fake = stubFetch((url, init) => site(url, init))
+  try {
+    const result = await worker.request('usage.get')
+    assert.ok(result.kind === 'ok')
+    assert.equal(result.snapshot.account.spend, 105.35)
+    assert.equal(fake.calls.length, 5)
+    assert.ok(fake.calls.every((call) => call.url.startsWith(`${ORIGIN}/api/`)))
+    assert.ok(fake.calls.every((call) => headerOf(call, 'Authorization') === 'Bearer sk-stored'))
+    assert.ok(fake.calls.every((call) => !call.url.includes('/api/auth/')))
+    assert.deepEqual(host.data().secrets, { username: 'fengkewei', apiKey: 'sk-stored' })
   } finally {
     fake.restore()
     await worker.deactivate()
@@ -458,40 +494,75 @@ test('login refuses to follow a redirect to another host', async () => {
   }
 })
 
-test('a 401 from a data endpoint logs in again once and retries', async () => {
-  const host = mockHost({ secrets: { username: 'fengkewei', password: PASSWORD } })
+test('a 401 from data endpoints falls back to SSO once and persists the fresh key', async () => {
+  const host = mockHost({
+    secrets: { username: 'fengkewei', password: PASSWORD, apiKey: 'sk-old' }
+  })
   const worker = await mountWorker(main, { host })
-  const issued: string[] = []
-  const accountKeys: (string | null)[] = []
   const site = createFakeSite({
-    nextKey: () => {
-      const key = `sk-${issued.length + 1}`
-      issued.push(key)
-      return key
-    },
+    nextKey: () => 'sk-fresh',
     data: (url, init) => {
-      const key = headerOf({ url, init }, 'Authorization')
-      if (url.endsWith('/api/account')) {
-        accountKeys.push(key)
-        if (key === 'Bearer sk-1') return jsonResponse({ error: 'expired' }, 401)
-      }
-      return null
+      if (!url.startsWith(`${ORIGIN}/api/`) || url.startsWith(`${ORIGIN}/api/auth/`)) return null
+      return headerOf({ url, init }, 'Authorization') === 'Bearer sk-old'
+        ? jsonResponse({ error: 'expired' }, 401)
+        : null
     }
   })
   const fake = stubFetch((url, init) => site(url, init))
   try {
     const result = await worker.request('usage.get')
     assert.ok(result.kind === 'ok')
-    assert.deepEqual(accountKeys, ['Bearer sk-1', 'Bearer sk-2'])
-    assert.equal(issued.length, 2)
-    assert.equal(fake.calls.filter((call) => call.url === SSO_URL).length, 2)
+    assert.equal(result.snapshot.account.spend, 105.35)
+    assert.equal(fake.calls.filter((call) => call.url === SSO_URL).length, 1)
+    const dataCalls = fake.calls.filter(
+      (call) =>
+        call.url.startsWith(`${ORIGIN}/api/`) && !call.url.startsWith(`${ORIGIN}/api/auth/`)
+    )
+    // Five failed attempts with the stale key, then five retries with the fresh one.
+    assert.equal(
+      dataCalls.filter((call) => headerOf(call, 'Authorization') === 'Bearer sk-old').length,
+      5
+    )
+    assert.equal(
+      dataCalls.filter((call) => headerOf(call, 'Authorization') === 'Bearer sk-fresh').length,
+      5
+    )
+    assert.deepEqual(host.data().secrets, {
+      username: 'fengkewei',
+      password: PASSWORD,
+      apiKey: 'sk-fresh'
+    })
   } finally {
     fake.restore()
     await worker.deactivate()
   }
 })
 
-test('saveCredentials stores only accepted credentials, then answers the snapshot', async () => {
+test('an invalid API key without a stored password asks for credentials', async () => {
+  const host = mockHost({ secrets: { username: 'fengkewei', apiKey: 'sk-dead' } })
+  const worker = await mountWorker(main, { host })
+  const site = createFakeSite({
+    data: (url, init) => {
+      if (!url.startsWith(`${ORIGIN}/api/`) || url.startsWith(`${ORIGIN}/api/auth/`)) return null
+      return headerOf({ url, init }, 'Authorization') === 'Bearer sk-dead'
+        ? jsonResponse({ error: 'invalid key' }, 401)
+        : null
+    }
+  })
+  const fake = stubFetch((url, init) => site(url, init))
+  try {
+    const result = await worker.request('usage.get')
+    assert.ok(result.kind === 'needs_credentials')
+    assert.match(result.message ?? '', /api key/i)
+    assert.equal(fake.calls.filter((call) => call.url === SSO_URL).length, 0)
+    assert.deepEqual(host.data().secrets, { username: 'fengkewei' })
+  } finally {
+    fake.restore()
+    await worker.deactivate()
+  }
+})
+
+test('saveCredentials stores accepted password credentials and the captured API key', async () => {
   const host = mockHost({})
   const worker = await mountWorker(main, { host })
   const site = createFakeSite({ nextKey: () => 'sk-saved' })
@@ -510,7 +581,11 @@ test('saveCredentials stores only accepted credentials, then answers the snapsho
       password: PASSWORD
     })
     assert.ok(saved.kind === 'ok')
-    assert.deepEqual(host.data().secrets, { username: 'fengkewei', password: PASSWORD })
+    assert.deepEqual(host.data().secrets, {
+      username: 'fengkewei',
+      password: PASSWORD,
+      apiKey: 'sk-saved'
+    })
 
     const callsBeforeBlank = fake.calls.length
     const blank = await worker.request('usage.saveCredentials', {
@@ -518,7 +593,16 @@ test('saveCredentials stores only accepted credentials, then answers the snapsho
       password: ''
     })
     assert.ok(blank.kind === 'needs_credentials')
-    assert.equal(blank.message, '请输入用户名和密码')
+    assert.equal(blank.message, '请输入用户名')
+    assert.equal(fake.calls.length, callsBeforeBlank)
+
+    const neither = await worker.request('usage.saveCredentials', {
+      username: 'fengkewei',
+      password: '',
+      apiKey: ''
+    })
+    assert.ok(neither.kind === 'needs_credentials')
+    assert.match(neither.message ?? '', /密码或 API Key/)
     assert.equal(fake.calls.length, callsBeforeBlank)
   } finally {
     fake.restore()
@@ -526,8 +610,134 @@ test('saveCredentials stores only accepted credentials, then answers the snapsho
   }
 })
 
+test('saveCredentials with a valid API key stores it and skips SSO', async () => {
+  const host = mockHost({})
+  const worker = await mountWorker(main, { host })
+  const site = createFakeSite()
+  const fake = stubFetch((url, init) => site(url, init))
+  try {
+    const saved = await worker.request('usage.saveCredentials', {
+      username: 'fengkewei',
+      password: PASSWORD,
+      apiKey: 'sk-input'
+    })
+    assert.ok(saved.kind === 'ok')
+    assert.equal(saved.snapshot.account.spend, 105.35)
+    assert.equal(fake.calls.filter((call) => call.url === SSO_URL).length, 0)
+    assert.equal(
+      fake.calls.filter((call) => call.url === `${ORIGIN}/api/auth/me`).length,
+      0
+    )
+    assert.ok(
+      fake.calls
+        .filter((call) => call.url === `${ORIGIN}/api/account`)
+        .every((call) => headerOf(call, 'Authorization') === 'Bearer sk-input')
+    )
+    assert.deepEqual(host.data().secrets, {
+      username: 'fengkewei',
+      password: PASSWORD,
+      apiKey: 'sk-input'
+    })
+  } finally {
+    fake.restore()
+    await worker.deactivate()
+  }
+})
+
+test('saveCredentials accepts an API key alone without storing a password', async () => {
+  const host = mockHost({})
+  const worker = await mountWorker(main, { host })
+  const site = createFakeSite()
+  const fake = stubFetch((url, init) => site(url, init))
+  try {
+    const saved = await worker.request('usage.saveCredentials', {
+      username: 'fengkewei',
+      password: '',
+      apiKey: 'sk-only'
+    })
+    assert.ok(saved.kind === 'ok')
+    assert.equal(fake.calls.filter((call) => call.url === SSO_URL).length, 0)
+    assert.deepEqual(host.data().secrets, {
+      username: 'fengkewei',
+      apiKey: 'sk-only'
+    })
+  } finally {
+    fake.restore()
+    await worker.deactivate()
+  }
+})
+
+test('saveCredentials with an invalid API key falls back to the password', async () => {
+  const host = mockHost({})
+  const worker = await mountWorker(main, { host })
+  const site = createFakeSite({
+    nextKey: () => 'sk-fresh',
+    data: (url, init) => {
+      if (url === `${ORIGIN}/api/account`) {
+        return headerOf({ url, init }, 'Authorization') === 'Bearer sk-fresh'
+          ? null
+          : jsonResponse({ error: 'invalid key' }, 401)
+      }
+      return null
+    }
+  })
+  const fake = stubFetch((url, init) => site(url, init))
+  try {
+    const saved = await worker.request('usage.saveCredentials', {
+      username: 'fengkewei',
+      password: PASSWORD,
+      apiKey: 'sk-invalid'
+    })
+    assert.ok(saved.kind === 'ok')
+    assert.equal(fake.calls.filter((call) => call.url === SSO_URL).length, 1)
+    const authHeaders = fake.calls
+      .filter((call) => call.url === `${ORIGIN}/api/account`)
+      .map((call) => headerOf(call, 'Authorization'))
+    assert.ok(authHeaders.includes('Bearer sk-invalid'))
+    assert.ok(authHeaders.includes('Bearer sk-fresh'))
+    assert.deepEqual(host.data().secrets, {
+      username: 'fengkewei',
+      password: PASSWORD,
+      apiKey: 'sk-fresh'
+    })
+  } finally {
+    fake.restore()
+    await worker.deactivate()
+  }
+})
+
+test('saveCredentials with an invalid API key and no password asks for a password', async () => {
+  const host = mockHost({})
+  const worker = await mountWorker(main, { host })
+  const site = createFakeSite({
+    data: (url, init) => {
+      if (url === `${ORIGIN}/api/account` && headerOf({ url, init }, 'Authorization') === 'Bearer sk-invalid') {
+        return jsonResponse({ error: 'invalid key' }, 401)
+      }
+      return null
+    }
+  })
+  const fake = stubFetch((url, init) => site(url, init))
+  try {
+    const result = await worker.request('usage.saveCredentials', {
+      username: 'fengkewei',
+      password: '',
+      apiKey: 'sk-invalid'
+    })
+    assert.ok(result.kind === 'needs_credentials')
+    assert.match(result.message ?? '', /密码/)
+    assert.equal(fake.calls.filter((call) => call.url === SSO_URL).length, 0)
+    assert.deepEqual(host.data().secrets, {})
+  } finally {
+    fake.restore()
+    await worker.deactivate()
+  }
+})
+
 test('clearCredentials forgets the account and stops calling the site', async () => {
-  const host = mockHost({ secrets: { username: 'fengkewei', password: PASSWORD } })
+  const host = mockHost({
+    secrets: { username: 'fengkewei', password: PASSWORD, apiKey: 'sk-test' }
+  })
   const worker = await mountWorker(main, { host })
   const fake = stubFetch(() => jsonResponse({ error: 'should not be called' }, 500))
   try {

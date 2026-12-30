@@ -59,6 +59,7 @@ const failure = atom<{ status: number | null; message: string } | null>(null)
 const formUsername = atom('')
 /** Kept in memory for the one save request, then cleared; never persisted or rendered. */
 const formPassword = atom('')
+const formApiKey = atom('')
 const formBusy = atom(false)
 const formError = atom<string | null>(null)
 /** Each block shows one window; today is the narrowest and the default. */
@@ -179,8 +180,13 @@ async function saveCredentials(): Promise<void> {
   if (read(formBusy)) return
   const username = read(formUsername).trim()
   const password = read(formPassword)
-  if (!username || !password) {
-    set(formError, '请输入用户名和密码')
+  const apiKey = read(formApiKey).trim()
+  if (!username) {
+    set(formError, '请输入用户名')
+    return
+  }
+  if (!password && !apiKey) {
+    set(formError, '请输入密码或 API Key')
     return
   }
   set(formBusy, true)
@@ -188,11 +194,14 @@ async function saveCredentials(): Promise<void> {
   try {
     const result = await plugin.request(
       'usage.saveCredentials',
-      { username, password },
+      { username, password, apiKey },
       { signal: panelSignal, timeoutMs: REQUEST_TIMEOUT_MS }
     )
     applyResult(result)
-    if (result.kind !== 'needs_credentials') set(formPassword, '')
+    if (result.kind !== 'needs_credentials') {
+      set(formPassword, '')
+      set(formApiKey, '')
+    }
   } catch (error) {
     set(formError, error instanceof Error && error.message ? error.message : '保存失败')
   } finally {
@@ -366,7 +375,7 @@ function CredentialsView() {
       <Stack gap="xs">
         <Heading level={2}>连接 HYQ AI</Heading>
         <Text size="sm" muted>
-          账号只保存在本机插件的加密凭据里，不会写入代码、日志或面板文本。
+          账号、密码和 API Key 只保存在本机插件的加密凭据里，不会写入代码、日志或面板文本。
         </Text>
       </Stack>
       {message || error ? (
@@ -389,11 +398,24 @@ function CredentialsView() {
         onChange={(value) => set(formPassword, value)}
         onSubmit={() => void saveCredentials()}
       />
+      <Input
+        label="API Key（可选）"
+        type="password"
+        value={read(formApiKey)}
+        placeholder="不填则用账号密码登录"
+        disabled={busy}
+        onChange={(value) => set(formApiKey, value)}
+        onSubmit={() => void saveCredentials()}
+      />
       <Button onPress={() => void saveCredentials()} disabled={busy}>
         {busy ? '正在登录…' : '保存并读取'}
       </Button>
       <Text size="xs" muted>
-        数据来自 ohmyai.hyqubit.com，只用于读取你自己的用量。
+        密码和 API Key 至少填一项。API Key 优先；未填或失效时回退账号密码登录，成功后自动保存
+        API Key。
+      </Text>
+      <Text size="xs" muted>
+        API Key 可在网站「API 接入」复制；数据来自 ohmyai.hyqubit.com，只用于读取你自己的用量。
       </Text>
     </Stack>
   )

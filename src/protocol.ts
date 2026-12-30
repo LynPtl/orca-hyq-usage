@@ -7,12 +7,12 @@ declare module 'orca' {
   interface PluginRequests {
     /** Every number the panel draws, from one worker round trip. */
     'usage.get': { output: UsageResult }
-    /** Validates the credentials against the site, then stores them in orca.secrets. */
+    /** Validates the API key first, then the password fallback; stores accepted values in orca.secrets. */
     'usage.saveCredentials': {
-      input: { username: string; password: string }
+      input: { username: string; password: string; apiKey?: string }
       output: UsageResult
     }
-    /** Deletes the stored username/password and asks for them again. */
+    /** Deletes the stored username/password/apiKey and asks for them again. */
     'usage.clearCredentials': { output: UsageResult }
   }
 }

@@ -82,9 +82,9 @@ test('an absent account shows the board length beside a dash', async () => {
   }
 })
 
-test('asks for credentials and never renders the password', async () => {
+test('asks for credentials and never renders the password or API key', async () => {
   const snapshot = sampleSnapshot()
-  let saved: { username: string; password: string } | null = null
+  let saved: { username: string; password: string; apiKey?: string } | null = null
   const host = mockHost({
     requests: {
       'usage.get': () => ({ kind: 'needs_credentials' }),
@@ -101,14 +101,73 @@ test('asks for credentials and never renders the password', async () => {
 
     await view.type({ label: '用户名' }, 'fengkewei')
     await view.type({ label: '密码' }, 's3cret-pw')
+    await view.type({ label: 'API Key（可选）' }, 'sk-ui-secret')
     assert.equal(view.findAll({ text: /s3cret-pw/ }).length, 0)
+    assert.equal(view.findAll({ text: /sk-ui-secret/ }).length, 0)
 
     await view.press({ text: '保存并读取' })
-    assert.deepEqual(saved, { username: 'fengkewei', password: 's3cret-pw' })
+    assert.deepEqual(saved, {
+      username: 'fengkewei',
+      password: 's3cret-pw',
+      apiKey: 'sk-ui-secret'
+    })
     assert.ok(view.find({ text: '¥105.35' }))
     assert.equal(view.findAll({ text: /s3cret-pw/ }).length, 0)
+    assert.equal(view.findAll({ text: /sk-ui-secret/ }).length, 0)
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.refusals, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('an API key alone can be saved without a password', async () => {
+  const snapshot = sampleSnapshot()
+  let saved: { username: string; password: string; apiKey?: string } | null = null
+  const host = mockHost({
+    requests: {
+      'usage.get': () => ({ kind: 'needs_credentials' }),
+      'usage.saveCredentials': (input) => {
+        saved = input
+        return { kind: 'ok', snapshot }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  try {
+    await view.type({ label: '用户名' }, 'fengkewei')
+    await view.type({ label: 'API Key（可选）' }, 'sk-only-key')
+    await view.press({ text: '保存并读取' })
+    assert.deepEqual(saved, { username: 'fengkewei', password: '', apiKey: 'sk-only-key' })
+    assert.ok(view.find({ text: '¥105.35' }))
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.refusals, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('the form requires a username and either a password or an API key', async () => {
+  let saved = 0
+  const host = mockHost({
+    requests: {
+      'usage.get': () => ({ kind: 'needs_credentials' }),
+      'usage.saveCredentials': () => {
+        saved += 1
+        return { kind: 'needs_credentials' }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  try {
+    await view.press({ text: '保存并读取' })
+    assert.equal(saved, 0)
+    assert.ok(view.find({ text: '请输入用户名' }))
+    await view.type({ label: '用户名' }, 'fengkewei')
+    await view.press({ text: '保存并读取' })
+    assert.equal(saved, 0)
+    assert.ok(view.find({ text: '请输入密码或 API Key' }))
+    assert.deepEqual(view.errors, [])
   } finally {
     await view.unmount()
   }

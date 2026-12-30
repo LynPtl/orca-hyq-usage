@@ -14,9 +14,21 @@
 
 ## 凭据
 
-站点已关闭直接密码接口 `/api/auth/login`（返回 410 `direct_password_login_disabled`），登录统一走 HYQ 统一登录（`/api/auth/sso/login` 跳转到 `id.hyqubit.com` 的 `hyq-account-login` 流程）。插件保存的用户名/密码仍可用：worker 用同一套账号密码流程登录，拿到站点 session cookie 后调用 `/api/auth/me` 取得 `api_key` 与用户名。启用了二次验证（MFA）或只支持飞书登录的账号无法在面板自动登录。
+站点 API Key 是首选凭据。它和网站「API 接入」里复制、调用模型用的 `sk-...` 是同一个 Key；`/api/account`、`/api/analytics/*`、`/api/leaderboard` 都接受 `Authorization: Bearer <api key>`，因此保存后切页、worker 被回收或 Orca 重启都不需要重新登录。`/api/auth/me` 不使用 Bearer，排行榜要匹配自己的名次，所以用户名仍然保存。
 
-首次打开、或凭据被清除时显示用户名/密码表单。提交走 worker 的 `usage.saveCredentials`：先通过 HYQ 统一登录验证，成功后才写入 `orca.secrets`（OS keyring 加密），失败则不改动已存凭据。登录得到的 `api_key` 只在 worker 进程内存里；任意接口 401 时用已存凭据重新登录一次。凭据、cookie 与 `api_key` 不写文件、不写日志、不返回给面板。
+站点已关闭直接密码接口 `/api/auth/login`（返回 410 `direct_password_login_disabled`），密码登录统一走 HYQ 统一登录（`/api/auth/sso/login` 跳转到 `id.hyqubit.com` 的 `hyq-account-login` 流程）。`usage.get` 按以下顺序工作：
+
+1. 先读取 `orca.secrets`（OS keyring 加密）里的用户名与 `apiKey`，有 Key 就直接并行请求 5 个数据接口；
+2. 没有 Key 或任一接口返回 401：删除失效 Key，用保存的用户名/密码走一次 HYQ 统一登录；成功后从 `/api/auth/me` 取得新的 `api_key` 写回 secrets，并重试本次数据；
+3. 没有可用凭据或回退也失败：回到凭据表单显示原因。
+
+首次打开、或凭据被清除时显示用户名、密码和可选的 API Key 表单。提交走 `usage.saveCredentials`：
+
+- 填了 API Key：先调 `/api/account` 验证；通过则保存用户名 + API Key（若同时填写了密码也一并加密保存，供 Key 失效时回退），不再走 SSO；
+- API Key 未填或验证返回 401：用填写的密码（或同一用户名下已保存的密码）走 HYQ 统一登录；成功后保存用户名、密码，以及 `/api/auth/me` 返回的 `api_key`；
+- 失败则不改动已存凭据。
+
+密码登录得到的 `api_key` 会立即持久化，所以升级前只保存了用户名/密码的账号，第一次刷新会静默走一次 SSO 并保存 Key，之后直接使用 Key。启用了二次验证（MFA）或只支持飞书登录的账号，在浏览器里登录网站后复制 API Key 填入即可在面板使用。凭据与 API Key 不写普通文件、不写日志、不返回给面板。
 
 清除已存凭据（下次打开回到表单）：
 
@@ -60,7 +72,7 @@ orca plugin shot local.hyq-usage --panel orca-hyq-usage --width 320
 - 今日/本月合计与两个明细列表共用同一份 `/api/analytics/console/usage` 行；合计包含全部原始行，明细会过滤零额行，因此明细金额之和可能略低于顶部合计。
 - `budget_rmb` 为 `null` 或 `0` 时不计算百分比，显示「月度额度未设置」。
 - 按模型只展示金额与占比，按调用端展示金额与 Token 占比；行的 `calls` 只计入顶部「本月调用」，不细分到模型或调用端。
-- 启用了二次验证（MFA）或只支持飞书登录的账号无法在面板自动登录，会停留在凭据表单并显示原因。
+- 未填写有效 API Key 时，启用了二次验证（MFA）或只支持飞书登录的账号无法通过密码自动回退，会停留在凭据表单；在网站「API 接入」复制 API Key 填入即可。
 - 榜单只返回有限条数（实测今日 50 条、本月 107 条），自己不在其中时名次显示 `— / 返回条数`：既可能是零用量，也可能是排在返回条数之后，面板无法区分。
 - 3 次自动重试都失败后回到 5 分钟周期；再点「刷新」会重新获得 3 次重试。
 - 周一当天打开面板时，本周榜与今日榜的时间窗口相同，两块数字会一样；随周内用量累积才拉开差异。
